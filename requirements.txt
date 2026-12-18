@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+sqlalchemy[asyncio]>=2.0
+asyncpg
+pydantic-settings>=2.0
+python-dotenv
+httpx
+langfuse
+openai>=1.0
