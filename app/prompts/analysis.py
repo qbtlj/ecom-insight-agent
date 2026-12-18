@@ -76,7 +76,7 @@ SYNTHESIS_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商产品与战�
 
 
 def format_reviews_for_prompt(reviews: Sequence[ReviewRecord]) -> str:
-    """Render sanitized review records into a compact, traceable plain-text block."""
+    """将脱敏评论列表渲染为紧凑、可按 review_id 溯源的纯文本块。"""
     lines: list[str] = []
     for rev in reviews:
         title = (rev.title or "").replace("\n", " ").strip()
@@ -92,7 +92,7 @@ def format_reviews_for_prompt(reviews: Sequence[ReviewRecord]) -> str:
 def build_single_competitor_messages(
     payload: ProductReviewsPayload,
 ) -> list[dict[str, str]]:
-    """Build chat messages for analyzing a single competitor's reviews."""
+    """构造单竞品评论分析的对话消息（system + user）。"""
     reviews_text = format_reviews_for_prompt(payload.reviews)
     user_content = (
         f"商品信息：\n"
@@ -115,7 +115,7 @@ def build_single_competitor_messages(
 def build_synthesis_report_messages(
     insights: Sequence[CompetitorInsight],
 ) -> list[dict[str, str]]:
-    """Build chat messages for synthesizing the cross-competitor Markdown report."""
+    """构造跨竞品汇总 Markdown 报告的对话消息（system + user）。"""
     serialized = json.dumps(
         [item.model_dump(mode="json") for item in insights],
         ensure_ascii=False,

@@ -1,6 +1,6 @@
-"""Run the single-threaded serial baseline pipeline and persist artifacts.
+"""运行单线程串行基线 Pipeline 并保存输出产物（报告与指标 JSON）。
 
-Usage:
+用法:
     .venv/bin/python scripts/run_serial_baseline.py
 """
 

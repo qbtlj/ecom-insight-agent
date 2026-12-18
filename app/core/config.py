@@ -13,28 +13,28 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Application
+    # 应用配置
     APP_NAME: str = "ecom-insight-agent"
     APP_ENV: str = "development"
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8000
     HEALTH_CHECK_TIMEOUT: float = 3.0
 
-    # Database
+    # 数据库配置
     DATABASE_URL: str = (
         "postgresql+asyncpg://postgres:postgres@localhost:5432/ecom_insight"
     )
     DB_ECHO: bool = False
 
-    # Redis
+    # Redis 配置
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # LLM
+    # LLM 配置
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
 
-    # Langfuse
+    # Langfuse 配置
     LANGFUSE_SECRET_KEY: str = ""
     LANGFUSE_PUBLIC_KEY: str = ""
     LANGFUSE_BASE_URL: str = "https://cloud.langfuse.com"

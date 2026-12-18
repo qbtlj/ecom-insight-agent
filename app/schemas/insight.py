@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class ReviewRecord(BaseModel):  # 用在llm输入的时候
-    """Sanitized review projection passed to analysis prompts (excludes aspect_hint)."""
+    """传给分析 Prompt 的脱敏评论投影（不包含 aspect_hint）。"""
 
     review_id: str
     rating: int = Field(..., ge=1, le=5)  # ... 表示必填；ge / le 是数值边界校验。
@@ -16,7 +16,7 @@ class ReviewRecord(BaseModel):  # 用在llm输入的时候
 
 
 class ProductReviewsPayload(BaseModel):
-    """Single competitor metadata bundled with its sanitized reviews."""
+    """单个竞品的商品元信息及其脱敏评论列表。"""
 
     sku: str
     product_name: str

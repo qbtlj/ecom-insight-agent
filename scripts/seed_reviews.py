@@ -1,15 +1,15 @@
-"""Generate and seed deterministic multi-competitor TWS ANC earbud reviews.
+"""生成并入库可复现的多竞品 TWS 主动降噪蓝牙耳机仿真评论数据集。
 
-Usage:
+用法:
     .venv/bin/python scripts/seed_reviews.py
 
-Features:
-    - 4 simulated anonymized TWS ANC earbuds (SKU-A ~ SKU-D)
-    - 110 reviews per product (440 total): REV-A001..REV-D110
-    - Realistic rating split (~45% 1-2★, 20% 3★, ~35% 4-5★ with low-info praise)
-    - Language split (~75% en, ~25% zh): Amazon SKUs English-dominant, Shopee mixed
-    - Deterministic output via random.seed(42) and fixed date window
-    - Idempotent execution via PostgreSQL upsert + stale seed cleanup
+特性:
+    - 4 款脱敏仿真 TWS 主动降噪蓝牙耳机（SKU-A ~ SKU-D）
+    - 每款 110 条评论（总计 440 条）：REV-A001..REV-D110
+    - 贴近真实的星级分布（约 45% 1-2★、20% 3★、约 35% 4-5★ 含无信息量水评）
+    - 语言分布（约 75% 英文、25% 中文）：Amazon 三款英文为主，Shopee 中英混合
+    - 通过 random.seed(42) 与固定日期区间保证生成结果完全可复现
+    - 通过 PostgreSQL upsert 与清理多余旧行支持幂等重复执行
 """
 
 from __future__ import annotations
@@ -64,10 +64,10 @@ class ProductSpec:
     primary_pain_1: str
     primary_pain_2: str
     signature_praise: str
-    # Exact per-SKU plan (totals = 110; across 4 SKUs: 198 neg 45%, 88 mid 20%, 154 pos 35%)
+    # 单 SKU 精确配额（每款 110 条；4 款合计：差评 198 / 45%、中评 88 / 20%、好评 154 / 35%）
     rating_counts: tuple[int, int, int, int, int]  # (1★, 2★, 3★, 4★, 5★)
-    en_count: int  # across 4 SKUs: 330/440 = 75.0% (Amazon ~83%, Shopee 50%)
-    fluff_count: int  # subset of 4-5★ tagged "general_praise"
+    en_count: int  # 4 款合计：330/440 = 75.0%（Amazon 约 83%，Shopee 50%）
+    fluff_count: int  # 4-5★ 中标记为 "general_praise" 的水评条数
 
 
 PRODUCT_SPECS: tuple[ProductSpec, ...] = (
@@ -81,7 +81,7 @@ PRODUCT_SPECS: tuple[ProductSpec, ...] = (
         primary_pain_1="battery",
         primary_pain_2="comfort",
         signature_praise="anc_performance",
-        rating_counts=(22, 28, 22, 16, 22),  # 50 neg, 22 mid, 38 pos
+        rating_counts=(22, 28, 22, 16, 22),  # 50 差评、22 中评、38 好评
         en_count=92,
         fluff_count=10,
     ),
@@ -95,7 +95,7 @@ PRODUCT_SPECS: tuple[ProductSpec, ...] = (
         primary_pain_1="connectivity",
         primary_pain_2="after_sales",
         signature_praise="value_for_money",
-        rating_counts=(23, 26, 22, 17, 22),  # 49 neg, 22 mid, 39 pos
+        rating_counts=(23, 26, 22, 17, 22),  # 49 差评、22 中评、39 好评
         en_count=92,
         fluff_count=10,
     ),
@@ -109,7 +109,7 @@ PRODUCT_SPECS: tuple[ProductSpec, ...] = (
         primary_pain_1="logistics_packaging",
         primary_pain_2="call_quality",
         signature_praise="design_and_battery",
-        rating_counts=(21, 29, 22, 15, 23),  # 50 neg, 22 mid, 38 pos
+        rating_counts=(21, 29, 22, 15, 23),  # 50 差评、22 中评、38 好评
         en_count=55,
         fluff_count=10,
     ),
@@ -123,14 +123,14 @@ PRODUCT_SPECS: tuple[ProductSpec, ...] = (
         primary_pain_1="build_quality",
         primary_pain_2="anc_noise",
         signature_praise="portability_and_price",
-        rating_counts=(24, 25, 22, 16, 23),  # 49 neg, 22 mid, 39 pos
+        rating_counts=(24, 25, 22, 16, 23),  # 49 差评、22 中评、39 好评
         en_count=91,
         fluff_count=10,
     ),
 )
 
 # ---------------------------------------------------------------------------
-# Shared opening / closing fragments (platform-aware where needed)
+# 共享开场白与收尾句片段（按需注入平台占位符）
 # ---------------------------------------------------------------------------
 
 ZH_OPENERS = [
@@ -262,7 +262,7 @@ EN_VERDICTS_POS = [
 ]
 
 # ---------------------------------------------------------------------------
-# Pain-point content banks (8 dimensions)
+# 痛点维度语料库（共 8 个维度）
 # ---------------------------------------------------------------------------
 
 PAIN_BANKS: dict[str, dict[str, Any]] = {
@@ -1269,7 +1269,7 @@ PAIN_BANKS: dict[str, dict[str, Any]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Substantive praise banks (4 signature SKU strengths + secondary sound_quality)
+# 实质性好评语料库（4 个竞品核心卖点 + 次要维度 sound_quality）
 # ---------------------------------------------------------------------------
 
 PRAISE_BANKS: dict[str, dict[str, Any]] = {
@@ -1726,7 +1726,7 @@ PRAISE_BANKS: dict[str, dict[str, Any]] = {
     },
 }
 
-# 40 distinct short low-information fluff reviews (zh) + 12 (en) -> tagged "general_praise"
+# 40 条中文 + 40 条英文互不重复的低信息量短水评，统一标记为 "general_praise"
 ZH_FLUFF: list[tuple[str, str]] = [
     ("不错", "挺不错的，用着顺手，好评。"),
     ("还行", "整体还行，日常听歌够用了。"),
@@ -1815,12 +1815,12 @@ EN_FLUFF: list[tuple[str, str]] = [
 
 
 # ---------------------------------------------------------------------------
-# Generator helpers
+# 生成器辅助函数
 # ---------------------------------------------------------------------------
 
 
 class ShuffledDeck:
-    """Draws items evenly without replacement, reshuffling only when exhausted."""
+    """无放回均匀抽样器：抽空一整轮后才重新复制并洗牌。"""
 
     def __init__(self, rng: random.Random) -> None:
         self._rng = rng
@@ -1968,7 +1968,7 @@ def _sample_helpful_votes(
         if r < 0.85:
             return rng.randint(3, 12)
         return rng.randint(13, 30)
-    # 4-5★ substantive praise
+    # 4-5★ 实质性好评
     if r < 0.50:
         return rng.randint(0, 2)
     if r < 0.85:
@@ -1979,7 +1979,7 @@ def _sample_helpful_votes(
 def _build_sku_plan(
     spec: ProductSpec, rng: random.Random
 ) -> list[tuple[int, str, str]]:
-    """Return 110 tuples of (rating, sentiment_bucket, aspect_hint)."""
+    """返回 110 条 (rating, 情感桶, aspect_hint) 配额元组。"""
     r1, r2, r3, r4, r5 = spec.rating_counts
     neg_total = r1 + r2
     mid_total = r3
@@ -1993,7 +1993,7 @@ def _build_sku_plan(
     ]
     rng.shuffle(minor_aspects)
 
-    # Negative aspects: dominant pain1 + pain2 + small realistic noise
+    # 差评维度：2 个核心痛点占主导，混入少量真实背景噪声
     neg_p1 = 23 if neg_total == 50 else 22
     neg_p2 = 20
     neg_minor = neg_total - neg_p1 - neg_p2  # 7
@@ -2006,7 +2006,7 @@ def _build_sku_plan(
     neg_ratings = [1] * r1 + [2] * r2
     rng.shuffle(neg_ratings)
 
-    # Neutral aspects (3★): mix praise of strength + complaint on pain point
+    # 中评维度（3★）：夸赞核心卖点 + 吐槽痛点
     mid_p1 = 10
     mid_p2 = 9
     mid_minor = mid_total - mid_p1 - mid_p2  # 3
@@ -2017,10 +2017,10 @@ def _build_sku_plan(
     )
     rng.shuffle(mid_aspects)
 
-    # Positive aspects (4-5★): signature praise + fluff ("general_praise") + sound_quality
+    # 好评维度（4-5★）：核心卖点 + 水评（"general_praise"）+ sound_quality
     pos_fluff = spec.fluff_count
     pos_secondary = 4
-    pos_sig = pos_total - pos_fluff - pos_secondary  # 24 or 25
+    pos_sig = pos_total - pos_fluff - pos_secondary  # 24 或 25
     pos_aspects = (
         [spec.signature_praise] * pos_sig
         + ["general_praise"] * pos_fluff
@@ -2040,7 +2040,7 @@ def _build_sku_plan(
 def _assign_languages(
     plan: list[tuple[int, str, str]], en_count: int, rng: random.Random
 ) -> list[str]:
-    """Assign 'en' proportionally across neg/mid/pos using largest-remainder rounding."""
+    """使用最大余数法，按 neg / mid / pos 桶比例分配英文评论配额。"""
     total = len(plan)
     assert 0 <= en_count <= total
     langs = ["zh"] * total
@@ -2071,7 +2071,7 @@ def _assign_languages(
 def generate_dataset(
     seed: int = SEED,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Generate deterministic products and reviews payload lists."""
+    """生成确定性的商品列表与评论列表数据。"""
     random.seed(seed)  # 按这个随机因子去抽选生成评论，无论多少次生成，这几次随机都是一样的评论集。换一个随机因子，进行生成的话，就是不一样的评论集了
     rng = random.Random(seed)
     deck = ShuffledDeck(rng)
@@ -2129,7 +2129,7 @@ def generate_dataset(
                 }
             )
 
-        # Sort chronologically so sentiments, languages, and aspects interleave naturally
+        # 按日期升序排列，使情感、语言和维度在时间轴上自然交错
         sku_rows.sort(key=lambda row: (row["review_date"], row["_tie"]))
         for seq, row in enumerate(sku_rows, start=1):
             row.pop("_tie")
@@ -2140,7 +2140,7 @@ def generate_dataset(
 
 
 # ---------------------------------------------------------------------------
-# Database persistence (idempotent upsert) & verification printout
+# 数据库持久化（幂等 upsert）与统计验证打印
 # ---------------------------------------------------------------------------
 
 
@@ -2184,7 +2184,7 @@ async def seed_database(session: AsyncSession) -> None:
     ]
 
     expected_ids = [r["review_id"] for r in review_rows]
-    # Remove any stale rows belonging to the seeded SKUs before upserting
+    # 在 upsert 前清理属于本次种子 SKU 的多余旧行
     await session.execute(
         delete(Review).where(
             Review.product_id.in_(sku_to_id.values()),

@@ -1,0 +1,588 @@
+"""基于 LangGraph Send API 的竞品分析并行 Multi-Agent 状态图。
+
+直接复用 Day 9 串行基线的 AsyncOpenAI 客户端配置、Prompt（app/prompts/analysis.py）、
+Pydantic 模型（app/schemas/insight.py）、数据库投影查询、JSON 解析/重试逻辑与
+Langfuse 追踪器，确保并行版与串行基线在模型、Prompt 和 temperature=0.1 上完全一致。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import operator
+import time
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Send
+from openai import AsyncOpenAI
+
+from app.core.config import settings
+from app.pipelines.serial_baseline import (
+    DEFAULT_TEMPERATURE,
+    TARGET_SKUS,
+    _analyze_single_competitor,
+    _create_llm_client,
+    _LangfuseTracer,
+    _synthesize_report,
+    audit_review_ids,
+    load_competitor_reviews,
+)
+from app.prompts.analysis import PROMPT_VERSION
+from app.schemas.insight import (
+    BaselineMetrics,
+    CompetitorInsight,
+    ProductReviewsPayload,
+    ReviewRecord,
+    SerialBaselineResult,
+    StepMetrics,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_CONCURRENCY = 4
+PARALLEL_TRACE_NAME = "parallel_competitor_graph"
+
+ReviewsLoader = Callable[[Sequence[str]], Awaitable[list[ProductReviewsPayload]]]
+CompetitorAnalyzer = Callable[
+    ["WorkerState"],
+    Awaitable[tuple[dict[str, Any] | CompetitorInsight, dict[str, Any] | StepMetrics]],
+]
+ReportSynthesizer = Callable[
+    [list[CompetitorInsight]],
+    Awaitable[tuple[str, dict[str, Any] | StepMetrics]],
+]
+
+
+class CompetitorGraphState(TypedDict):
+    """在加载、扇出归并与汇总节点之间共享的主图状态。"""
+
+    skus: list[str]
+    competitor_payloads: list[dict[str, Any]]  # 存放待扇出的列表，WorkerState对象列表
+    insights: Annotated[list[dict[str, Any]], operator.add]  # 用到Annotated[list..., operator.add], 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
+    step_metrics: Annotated[list[dict[str, Any]], operator.add]
+    report_markdown: str
+    synthesis_metrics: dict[str, Any]
+
+
+class WorkerState(TypedDict):
+    """通过 Send 派发给每个并行 analyze_competitor 工作节点的私有输入状态。"""
+
+    sku: str
+    product: dict[str, Any]  # 该竞品的商品元信息字典，固定包含以下 6 个键：sku、product_name、brand、category、platform、price
+    reviews: list[dict[str, Any]]
+
+
+class _BoundTracer:
+    """为追踪器绑定固定的父级 trace_context，用于将并发 Send 分支挂载到同一父 Trace。"""
+
+    def __init__(
+        self,
+        tracer: Any,
+        trace_context: dict[str, str] | None = None,
+    ) -> None:
+        self._tracer = tracer
+        self._trace_context = trace_context
+
+    @property
+    def enabled(self) -> bool:
+        return bool(getattr(self._tracer, "enabled", False))
+
+    @property
+    def trace_id(self) -> str | None:
+        return getattr(self._tracer, "trace_id", None)
+
+    @property
+    def trace_url(self) -> str | None:
+        return getattr(self._tracer, "trace_url", None)
+
+    @contextmanager
+    def start_observation(
+        self,
+        name: str,
+        *,
+        as_type: Literal["span", "generation"] = "span",
+        input_data: Any = None,
+        model: str | None = None,
+        model_parameters: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        trace_context: dict[str, str] | None = None,
+    ) -> Iterator[Any]:
+        effective_ctx = (
+            trace_context
+            if trace_context is not None
+            else (
+                self._trace_context
+                if self._trace_context is not None
+                else getattr(self._tracer, "root_trace_context", None)
+            )
+        )
+        with self._tracer.start_observation(
+            name,
+            as_type=as_type,
+            input_data=input_data,
+            model=model,
+            model_parameters=model_parameters,
+            metadata=metadata,
+            trace_context=effective_ctx,
+        ) as obs:
+            yield obs
+
+
+def payload_to_worker_state(payload: ProductReviewsPayload) -> WorkerState:
+    """将脱敏的 ProductReviewsPayload 转换为可序列化的 WorkerState 字典。"""
+    return {
+        "sku": payload.sku,
+        "product": {
+            "sku": payload.sku,
+            "product_name": payload.product_name,
+            "brand": payload.brand,
+            "category": payload.category,
+            "platform": payload.platform,
+            "price": payload.price,
+        },
+        "reviews": [review.model_dump(mode="json") for review in payload.reviews],
+    }
+
+
+def worker_state_to_payload(state: WorkerState) -> ProductReviewsPayload:
+    """将 WorkerState 还原为经过校验的 ProductReviewsPayload（自动丢弃多余键）。"""
+    prod = state["product"]
+    return ProductReviewsPayload(
+        sku=state["sku"],
+        product_name=str(prod.get("product_name") or prod["name"]),
+        brand=str(prod.get("brand", "")),
+        category=str(prod.get("category", "")),
+        platform=str(prod["platform"]),
+        price=float(prod["price"]),
+        reviews=[ReviewRecord.model_validate(r) for r in state["reviews"]],
+    )
+
+
+def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:  #  # 🔺 扇出
+    """动态扇出：为每个竞品负载生成一个 Send 任务。"""
+    payloads = state.get("competitor_payloads", [])
+    return [Send("analyze_competitor", payload) for payload in payloads]  # payloads 有几条，就构造几个指向 "analyze_competitor" 的 Send
+
+
+def _to_insight_dict(item: dict[str, Any] | CompetitorInsight) -> dict[str, Any]:
+    if isinstance(item, CompetitorInsight):
+        return item.model_dump(mode="json")
+    return CompetitorInsight.model_validate(item).model_dump(mode="json")
+
+
+def _to_metrics_dict(item: dict[str, Any] | StepMetrics) -> dict[str, Any]:
+    if isinstance(item, StepMetrics):
+        return item.model_dump(mode="json")
+    return StepMetrics.model_validate(item).model_dump(mode="json")
+
+
+def build_competitor_graph(
+    *,
+    client: AsyncOpenAI | None = None,
+    model: str | None = None,
+    temperature: float = DEFAULT_TEMPERATURE,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    tracer: Any | None = None,
+    parent_trace_context: dict[str, str] | None = None,
+    reviews_loader: ReviewsLoader | None = None,
+    analyzer: CompetitorAnalyzer | None = None,
+    synthesizer: ReportSynthesizer | None = None,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """构建并编译用于并行竞品分析的 LangGraph StateGraph。
+
+    Args:
+        client: 复用的 AsyncOpenAI 客户端。调用真实 LLM 节点时需要提供
+            （除非像单元测试那样同时注入了 `analyzer` 和 `synthesizer`）；
+            若在真实调用时未传，则会从 `.env` 懒加载初始化。
+        model: 与 `client` 匹配的模型名（若 `client` 懒加载则默认取 settings.LLM_MODEL）。
+        temperature: 采样温度（默认 0.1，与串行基线保持一致）。
+        max_concurrency: 通过 `asyncio.Semaphore` 限制 `analyze_competitor` 并行上限（默认 4）。
+        tracer: 可选的 Langfuse 追踪器（需提供 `start_observation(...)`，如
+            `_LangfuseTracer(explicit_parent=True)`），默认使用空实现追踪器。
+        parent_trace_context: 可选的 `{"trace_id": ..., "parent_span_id": ...}` 字典，
+            用于将所有节点观测记录挂载到同一父级 Langfuse Trace 下。
+        reviews_loader: 可选的异步评论加载函数（用于单元测试）；
+            默认复用 `load_competitor_reviews`（显式列投影，排除 aspect_hint）。
+        analyzer: 可选的异步单竞品分析函数（用于单元测试注入 Mock）。
+        synthesizer: 可选的异步报告汇总函数（用于单元测试注入 Mock）。
+    """
+    if max_concurrency < 1:
+        raise ValueError(f"max_concurrency 必须 >= 1，当前为 {max_concurrency}")
+
+    base_tracer = (
+        tracer
+        if tracer is not None
+        else _LangfuseTracer(enabled=False, explicit_parent=True)
+    )
+    bound_tracer = _BoundTracer(base_tracer, parent_trace_context)
+    semaphore = asyncio.Semaphore(max_concurrency)
+    loader = reviews_loader if reviews_loader is not None else load_competitor_reviews
+
+    llm_client = client
+    llm_model = model
+
+    def _get_llm() -> tuple[AsyncOpenAI, str]:
+        nonlocal llm_client, llm_model
+        if llm_client is None:
+            created_client, created_model, _ = _create_llm_client()
+            llm_client = created_client
+            if not llm_model:
+                llm_model = created_model
+        elif not llm_model:
+            env_model = settings.LLM_MODEL.strip()
+            if not env_model:
+                raise RuntimeError("缺少必要的 LLM 配置: LLM_MODEL。")
+            llm_model = env_model
+        return llm_client, llm_model
+
+    async def load_reviews_node(
+        state: CompetitorGraphState,
+    ) -> dict[str, Any]:
+        skus = list(state.get("skus") or TARGET_SKUS)
+        t0 = time.perf_counter()
+        with bound_tracer.start_observation(
+            "load_reviews",
+            as_type="span",
+            input_data={"skus": skus},
+        ) as span:
+            payloads = await loader(skus)
+            worker_payloads = [payload_to_worker_state(p) for p in payloads]
+            duration = round(time.perf_counter() - t0, 3)
+            total_reviews = sum(len(wp["reviews"]) for wp in worker_payloads)
+            span.update(
+                output={
+                    "competitor_count": len(worker_payloads),
+                    "total_reviews": total_reviews,
+                },
+                metadata={"duration_seconds": duration},
+            )
+        logger.info(
+            "Loaded %d reviews across %d SKUs in %.2fs.",
+            total_reviews,
+            len(worker_payloads),
+            duration,
+        )
+        return {"competitor_payloads": worker_payloads}
+
+    async def analyze_competitor_node(
+        state: WorkerState,  # LangGraph 自动把每个 Send 携带的 WorkerState 传入
+    ) -> dict[str, Any]:
+        sku = state["sku"]
+        # 有N个sku要分析，就会有N个Send，就会有N个analyze_competitor_node要跑，N太大，那并发就会很大
+        # 为了避免并发太大，所以加了 asyncio.Semaphore(max_concurrency)来设置并发上限
+        async with semaphore:
+            if analyzer is not None:
+                t0 = time.perf_counter()
+                with bound_tracer.start_observation(
+                    f"analyze_{sku}",
+                    as_type="generation",
+                    input_data={
+                        "sku": sku,
+                        "review_count": len(state["reviews"]),
+                    },
+                    model=llm_model or "custom-analyzer",
+                    model_parameters={"temperature": temperature},
+                    metadata={"sku": sku, "mocked": True},
+                ) as gen:
+                    raw_insight, raw_metric = await analyzer(state)
+                    insight_dict = _to_insight_dict(raw_insight)
+                    metric_dict = _to_metrics_dict(raw_metric)
+                    gen.update(
+                        output=insight_dict,
+                        usage_details={
+                            "input": metric_dict["prompt_tokens"],
+                            "output": metric_dict["completion_tokens"],
+                            "total": metric_dict["total_tokens"],
+                        },
+                        metadata={
+                            "duration_seconds": round(time.perf_counter() - t0, 3),
+                            "pain_point_count": len(
+                                insight_dict.get("top_pain_points", [])
+                            ),
+                        },
+                    )
+            else:
+                payload = worker_state_to_payload(state)
+                active_client, active_model = _get_llm()
+                logger.info(
+                    "[parallel] Analyzing %s (%s, %d reviews)...",
+                    payload.sku,
+                    payload.product_name,
+                    len(payload.reviews),
+                )
+                insight_obj, metric_obj = await _analyze_single_competitor(
+                    active_client,
+                    model=active_model,
+                    payload=payload,
+                    temperature=temperature,
+                    tracer=bound_tracer,  # type: ignore[arg-type]
+                )
+                insight_dict = insight_obj.model_dump(mode="json")
+                metric_dict = metric_obj.model_dump(mode="json")
+                logger.info(
+                    "[parallel] Finished %s in %.2fs (tokens=%d: in=%d, out=%d).",
+                    metric_obj.step,
+                    metric_obj.duration_seconds,
+                    metric_obj.total_tokens,
+                    metric_obj.prompt_tokens,
+                    metric_obj.completion_tokens,
+                )
+
+        return {  # 返回单元素列表 {"insights": [insight_dict], "step_metrics": [metric_dict]}，交由 operator.add 拼接回主状态。
+            "insights": [insight_dict],
+            "step_metrics": [metric_dict],
+        }
+
+    async def synthesize_report_node(
+        state: CompetitorGraphState,
+    ) -> dict[str, Any]:
+        raw_insights = state.get("insights", [])
+        sorted_insights = [
+            CompetitorInsight.model_validate(item)
+            for item in sorted(raw_insights, key=lambda x: str(x["sku"]))
+        ]
+
+        if synthesizer is not None:
+            t0 = time.perf_counter()
+            with bound_tracer.start_observation(
+                "synthesize_report",
+                as_type="generation",
+                input_data={
+                    "competitor_count": len(sorted_insights),
+                    "skus": [item.sku for item in sorted_insights],
+                },
+                model=llm_model or "custom-synthesizer",
+                model_parameters={"temperature": temperature},
+                metadata={"mocked": True},
+            ) as gen:
+                report_md, raw_metric = await synthesizer(sorted_insights)
+                metric_dict = _to_metrics_dict(raw_metric)
+                gen.update(
+                    output=report_md,
+                    usage_details={
+                        "input": metric_dict["prompt_tokens"],
+                        "output": metric_dict["completion_tokens"],
+                        "total": metric_dict["total_tokens"],
+                    },
+                    metadata={
+                        "duration_seconds": round(time.perf_counter() - t0, 3),
+                        "report_chars": len(report_md),
+                    },
+                )
+        else:
+            active_client, active_model = _get_llm()
+            logger.info(
+                "[parallel] Synthesizing report for %d competitors (%s)...",
+                len(sorted_insights),
+                ", ".join(item.sku for item in sorted_insights),
+            )
+            report_md, metric_obj = await _synthesize_report(
+                active_client,
+                model=active_model,
+                insights=sorted_insights,
+                temperature=temperature,
+                tracer=bound_tracer,  # type: ignore[arg-type]
+            )
+            metric_dict = metric_obj.model_dump(mode="json")
+            logger.info(
+                "[parallel] Finished synthesize_report in %.2fs (tokens=%d: in=%d, out=%d).",
+                metric_obj.duration_seconds,
+                metric_obj.total_tokens,
+                metric_obj.prompt_tokens,
+                metric_obj.completion_tokens,
+            )
+
+        return {
+            "report_markdown": report_md,
+            "synthesis_metrics": metric_dict,
+        }
+
+    builder: StateGraph[Any] = StateGraph(CompetitorGraphState)
+    builder.add_node("load_reviews", load_reviews_node)
+    builder.add_node("analyze_competitor", analyze_competitor_node)
+    builder.add_node("synthesize_report", synthesize_report_node)
+
+    builder.add_edge(START, "load_reviews")
+    """
+    🔺 fan_out_competitors 如何用 Send 实现动态扇出与并发？
+    Send(node, arg) 只有两个参数：
+    -node：目标节点名（这里是 "analyze_competitor"）。
+    -arg：只发给这一次调用的私有输入（这里是单个 SKU 的 WorkerState，而不是整份主状态）。
+
+    结合 competitor_graph.py，按  3 个 superstep 走一遍：
+    Step 1（Superstep 1）：load_reviews 准备数据
+    load_reviews_node 查库后，把每个 SKU 转成符合 WorkerState 的字典 {"sku": ..., "product": ..., "reviews": [...]}，写入 state["competitor_payloads"]。N 在这一步才真正确定。
+
+    Step 2（路由阶段）：fan_out_competitors 返回 N 个 Send
+    把 fan_out_competitors 注册为 load_reviews 的条件边：
+        builder.add_conditional_edges(
+            "load_reviews",
+            fan_out_competitors,
+            ["analyze_competitor"],  # 声明可能的目标节点，供 get_graph() 绘图与拓扑校验使用
+        )
+    load_reviews 返回后，LangGraph 调用 fan_out_competitors：
+        def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:
+            payloads = state.get("competitor_payloads", [])
+            return [Send("analyze_competitor", payload) for payload in payloads]
+    运行期有 4 个 SKU，就返回 4 个独立的 Send：
+        [
+            Send("analyze_competitor", {"sku": "SKU-A", "product": {...}, "reviews": [...]}),
+            Send("analyze_competitor", {"sku": "SKU-B", "product": {...}, "reviews": [...]}),
+            Send("analyze_competitor", {"sku": "SKU-C", "product": {...}, "reviews": [...]}),
+            Send("analyze_competitor", {"sku": "SKU-D", "product": {...}, "reviews": [...]}),
+        ]
+
+    Step 3（Superstep 2）：并发执行 N 个 worker 任务 + 隔离输入
+    LangGraph 看到 list[Send] 后，会在同一个 superstep 里为每个 Send 生成一个独立 task，全部指向同一个 analyze_competitor_node 函数：
+        -输入隔离：每个 task 收到的 state 参数直接是对应 Send 的 arg（WorkerState），不是 CompetitorGraphState——所以 SKU-A 的 worker 根本看不到 SKU-B 的评论。
+        -异步并发：因为 analyze_competitor_node 是 async def，在 graph.ainvoke(...) 下调度器会在同一事件循环中同时启动这 N 个协程
+        -并发上限：在 analyze_competitor_node 内部加了 asyncio.Semaphore(max_concurrency)，防止 N 很大时打爆模型接口限流。
+    
+    Step 4（Superstep 2 → 3）：归并
+        -私有输入，写回主状态：每个 worker 返回 {"insights": [insight_dict], "step_metrics": [metric_dict]}，LangGraph 会把这些更新写回主状态 CompetitorGraphState。 
+        -归并： 配了 Annotated[list[dict], operator.add] 后，框架会把 N 个单元素列表合并成长度为 N 的列表。
+        -显式排序：为了不依赖并发分支的完成或归并顺序，synthesize_report_node 在拼 Prompt 前显式按 sku 升序排序（单测里就是 D -> C -> B -> A 倒序完成，但汇总收到 A, B, C, D）。
+    """
+    builder.add_conditional_edges(
+        "load_reviews",
+        fan_out_competitors,  # 🔺 扇出
+        ["analyze_competitor"],  # 声明可能的目标节点
+    )
+    builder.add_edge("analyze_competitor", "synthesize_report")
+    builder.add_edge("synthesize_report", END)
+
+    return builder.compile()
+
+
+async def run_competitor_graph(
+    skus: Sequence[str] = TARGET_SKUS,
+    *,
+    temperature: float = DEFAULT_TEMPERATURE,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    enable_langfuse: bool = True,
+) -> SerialBaselineResult:
+    """端到端执行编译后的并行 LangGraph 工作流，并记录追踪与指标。"""
+    client, model, safe_base_url = _create_llm_client()
+    tracer = _LangfuseTracer(enabled=enable_langfuse, explicit_parent=True)
+
+    started_at = datetime.now(timezone.utc)
+    t_total = time.perf_counter()
+
+    try:
+        with tracer.start_trace(
+            PARALLEL_TRACE_NAME,
+            input_data={
+                "skus": list(skus),
+                "temperature": temperature,
+                "max_concurrency": max_concurrency,
+            },
+            metadata={
+                "pipeline": PARALLEL_TRACE_NAME,
+                "execution_mode": "parallel",
+                "max_concurrency": max_concurrency,
+                "model": model,
+                "base_url": safe_base_url,
+                "temperature": temperature,
+                "prompt_version": PROMPT_VERSION,
+                "skus": list(skus),
+            },
+            tags=["parallel", "langgraph", "send", "day10"],
+        ) as root_span:
+            graph = build_competitor_graph(
+                client=client,
+                model=model,
+                temperature=temperature,
+                max_concurrency=max_concurrency,
+                tracer=tracer,
+                parent_trace_context=tracer.root_trace_context,
+            )
+            final_state = await graph.ainvoke(
+                {
+                    "skus": list(skus),
+                    "competitor_payloads": [],
+                    "insights": [],
+                    "step_metrics": [],
+                    "report_markdown": "",
+                    "synthesis_metrics": {},
+                }
+            )
+
+            insights = [
+                CompetitorInsight.model_validate(item)
+                for item in sorted(
+                    final_state["insights"], key=lambda x: str(x["sku"])
+                )
+            ]
+            worker_steps = [
+                StepMetrics.model_validate(item)
+                for item in sorted(
+                    final_state["step_metrics"], key=lambda x: str(x["step"])
+                )
+            ]
+            synth_step = StepMetrics.model_validate(final_state["synthesis_metrics"])
+            steps = [*worker_steps, synth_step]
+            report_md = str(final_state["report_markdown"])
+
+            sku_to_valid_ids = {
+                wp["sku"]: {r["review_id"] for r in wp["reviews"]}
+                for wp in final_state["competitor_payloads"]
+            }
+            audit = audit_review_ids(insights, report_md, sku_to_valid_ids)
+
+            total_duration = round(time.perf_counter() - t_total, 3)
+            llm_duration = round(
+                sum(s.duration_seconds for s in steps if s.model is not None), 3
+            )
+            total_prompt = sum(s.prompt_tokens for s in steps)
+            total_completion = sum(s.completion_tokens for s in steps)
+            total_tokens = sum(s.total_tokens for s in steps)
+
+            root_span.update(
+                output={
+                    "report_chars": len(report_md),
+                    "total_tokens": total_tokens,
+                    "total_duration_seconds": total_duration,
+                    "cumulative_llm_duration_seconds": llm_duration,
+                    "insight_validity_rate": audit.validity_rate,
+                    "report_validity_rate": audit.report_validity_rate,
+                },
+                metadata={
+                    "max_concurrency": max_concurrency,
+                    "prompt_tokens": total_prompt,
+                    "completion_tokens": total_completion,
+                    "total_tokens": total_tokens,
+                },
+            )
+    finally:
+        await client.close()
+        tracer.flush_and_shutdown()
+
+    metrics = BaselineMetrics(
+        pipeline=PARALLEL_TRACE_NAME,
+        model=model,
+        base_url=safe_base_url,
+        temperature=temperature,
+        prompt_version=PROMPT_VERSION,
+        started_at=started_at,
+        finished_at=datetime.now(timezone.utc),
+        steps=steps,
+        prompt_tokens=total_prompt,
+        completion_tokens=total_completion,
+        total_tokens=total_tokens,
+        llm_duration_seconds=llm_duration,
+        total_duration_seconds=total_duration,
+        langfuse_enabled=tracer.enabled,
+        langfuse_trace_id=tracer.trace_id,
+        langfuse_trace_url=tracer.trace_url,
+        review_id_audit=audit,
+    )
+    return SerialBaselineResult(
+        insights=insights,
+        report_markdown=report_md,
+        metrics=metrics,
+    )

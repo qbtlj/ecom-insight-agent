@@ -1,8 +1,7 @@
-"""Strictly single-threaded serial baseline pipeline with optional Langfuse tracing.
+"""严格单线程串行基线 Pipeline（支持可选的 Langfuse 追踪）。
 
-Intentionally avoids LangGraph and concurrency (no asyncio.gather / create_task)
-so latency and token metrics serve as an apples-to-apples baseline for the later
-parallel pipeline.
+刻意不引入 LangGraph 和并发原语（不使用 asyncio.gather / create_task），
+使耗时与 Token 指标能够作为后续并行 Pipeline 的公平对照基线。
 """
 
 from __future__ import annotations
@@ -73,13 +72,18 @@ class _SafeObservation:  # （容错代理）：包住原生 span/generation 对
 
 
 class _LangfuseTracer:
-    """Thin wrapper around Langfuse v5 SDK that degrades gracefully on errors."""
+    """对 Langfuse v5 SDK 的轻量封装，发生未配置、鉴权失败或网络异常时优雅降级。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, enabled: bool = True, explicit_parent: bool = False) -> None:
         self.client: Langfuse | None = None
         self.enabled: bool = False
         self.trace_id: str | None = None
+        self.root_span_id: str | None = None
         self.trace_url: str | None = None
+        self._explicit_parent: bool = explicit_parent
+
+        if not enabled:
+            return
 
         public_key = settings.LANGFUSE_PUBLIC_KEY.strip()
         secret_key = settings.LANGFUSE_SECRET_KEY.strip()
@@ -152,7 +156,14 @@ class _LangfuseTracer:
             )
             prop_cm.__enter__()
             try:
-                self.trace_id = self.client.get_current_trace_id()
+                self.trace_id = (
+                    getattr(raw_span, "trace_id", None)
+                    or self.client.get_current_trace_id()
+                )
+                self.root_span_id = (
+                    getattr(raw_span, "id", None)
+                    or self.client.get_current_observation_id()
+                )
                 self.trace_url = self.client.get_trace_url(trace_id=self.trace_id)
             except Exception:
                 pass
@@ -171,6 +182,15 @@ class _LangfuseTracer:
             self._safe_exit(prop_cm)
             self._safe_exit(span_cm)
 
+    @property
+    def root_trace_context(self) -> dict[str, str] | None:
+        if not self.enabled or not self.trace_id:
+            return None
+        ctx: dict[str, str] = {"trace_id": self.trace_id}
+        if self.root_span_id:
+            ctx["parent_span_id"] = self.root_span_id
+        return ctx
+
     @contextmanager
     def start_observation(
         self,
@@ -181,26 +201,61 @@ class _LangfuseTracer:
         model: str | None = None,
         model_parameters: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        trace_context: dict[str, str] | None = None,
     ) -> Iterator[_SafeObservation | _NoOpObservation]:
         if not self.enabled or self.client is None:
             yield _NoOpObservation()
             return
 
+        effective_ctx = (
+            trace_context
+            if trace_context is not None
+            else (self.root_trace_context if self._explicit_parent else None)
+        )
+
+        kwargs: dict[str, Any] = {
+            "name": name,
+            "as_type": as_type,
+            "input": input_data,
+            "metadata": metadata,
+        }
+        if as_type == "generation":
+            if model is not None:
+                kwargs["model"] = model
+            if model_parameters is not None:
+                kwargs["model_parameters"] = model_parameters
+
+        if effective_ctx is not None:
+            raw_obs: Any = None
+            try:
+                raw_obs = self.client.start_observation(
+                    trace_context=effective_ctx,  # type: ignore[arg-type]
+                    **kwargs,
+                )
+                obs: _SafeObservation | _NoOpObservation = _SafeObservation(raw_obs)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to open Langfuse observation %s (ignored): %s", name, exc
+                )
+                raw_obs = None
+                obs = _NoOpObservation()
+
+            try:
+                yield obs
+            finally:
+                if raw_obs is not None:
+                    try:
+                        raw_obs.end()
+                    except Exception as exc:
+                        logger.warning(
+                            "Langfuse observation end failed (ignored): %s", exc
+                        )
+            return
+
         cm: Any = None
         try:
-            kwargs: dict[str, Any] = {
-                "name": name,
-                "as_type": as_type,
-                "input": input_data,
-                "metadata": metadata,
-            }
-            if as_type == "generation":
-                if model is not None:
-                    kwargs["model"] = model
-                if model_parameters is not None:
-                    kwargs["model_parameters"] = model_parameters
             cm = self.client.start_as_current_observation(**kwargs)
-            obs: _SafeObservation | _NoOpObservation = _SafeObservation(cm.__enter__())
+            obs = _SafeObservation(cm.__enter__())
         except Exception as exc:
             logger.warning(
                 "Failed to open Langfuse observation %s (ignored): %s", name, exc
@@ -268,7 +323,7 @@ def _create_llm_client() -> tuple[AsyncOpenAI, str, str]:
 async def load_competitor_reviews(
     skus: Sequence[str] = TARGET_SKUS,
 ) -> list[ProductReviewsPayload]:
-    """Load requested products and their sanitized reviews without fetching aspect_hint."""
+    """按指定 SKU 加载商品元信息与脱敏评论（严禁查询 aspect_hint）。"""
     async with async_session_factory() as session:
         product_stmt = select(
             Product.id,
@@ -290,7 +345,7 @@ async def load_competitor_reviews(
             )
 
         payloads: list[ProductReviewsPayload] = []
-        # Strictly sequential per-SKU query, explicitly excluding Review.aspect_hint
+        # 严格按 SKU 顺序逐个查询，显式排除 Review.aspect_hint
         for sku in skus:
             prow = by_sku[sku]
             review_stmt = (
@@ -394,7 +449,7 @@ def _parse_competitor_insight(
     raw_text: str, payload: ProductReviewsPayload
 ) -> CompetitorInsight:
     data = _extract_json_object(raw_text)
-    # Keep deterministic product metadata intact if omitted by the model
+    # 若模型遗漏确定性商品元信息，则用输入值兜底补齐
     data.setdefault("sku", payload.sku)
     data.setdefault("product_name", payload.product_name)
     data.setdefault("platform", payload.platform)
@@ -589,7 +644,7 @@ def audit_review_ids(
     report_md: str,
     sku_to_valid_ids: dict[str, set[str]],
 ) -> ReviewIdAudit:
-    """Audit cited review_ids in structured insights and the final Markdown report."""
+    """审计结构化洞察与最终 Markdown 报告中引用的 review_id 真实性。"""
     all_valid_ids: set[str] = set()
     for ids in sku_to_valid_ids.values():
         all_valid_ids.update(ids)
@@ -655,9 +710,9 @@ async def run_serial_baseline(
     skus: Sequence[str] = TARGET_SKUS,
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> SerialBaselineResult:
-    """Execute the full serial baseline pipeline for the specified SKUs."""
+    """针对指定 SKU 执行完整的串行基线 Pipeline。"""
     client, model, safe_base_url = _create_llm_client()
-    # Initialize Langfuse outside the pipeline timer so auth_check does not skew latency
+    # 在主计时器之前初始化 Langfuse，避免 auth_check 网络延迟污染基线耗时
     tracer = _LangfuseTracer()
 
     started_at = datetime.now(timezone.utc)
@@ -680,7 +735,7 @@ async def run_serial_baseline(
             },
             tags=["baseline", "serial", "step3"],
         ) as root_span:
-            # 1. Load sanitized reviews from PostgreSQL (never loads aspect_hint)
+            # 1. 从 PostgreSQL 加载脱敏评论（绝不读取 aspect_hint）
             t_load = time.perf_counter()
             with tracer.start_observation(
                 "load_reviews",
@@ -710,7 +765,7 @@ async def run_serial_baseline(
                 load_dur,
             )
 
-            # 2. Strict serial loop: analyze SKU-A -> SKU-B -> SKU-C -> SKU-D
+            # 2. 严格串行循环：依次分析 SKU-A -> SKU-B -> SKU-C -> SKU-D
             for payload in payloads:
                 logger.info(
                     "Analyzing %s (%s, %d reviews)...",
@@ -736,7 +791,7 @@ async def run_serial_baseline(
                     step_metric.completion_tokens,
                 )
 
-            # 3. Synthesize final cross-competitor Markdown report
+            # 3. 生成最终跨竞品汇总 Markdown 报告
             logger.info("Synthesizing cross-competitor Markdown report...")
             report_md, synth_metric = await _synthesize_report(
                 client,
@@ -754,7 +809,7 @@ async def run_serial_baseline(
                 synth_metric.completion_tokens,
             )
 
-            # 4. Audit review_id authenticity against DB IDs
+            # 4. 对照数据库真实编号审计 review_id 真实性
             sku_to_valid_ids = {
                 p.sku: {r.review_id for r in p.reviews} for p in payloads
             }
