@@ -1,6 +1,8 @@
 from app.schemas.insight import (
     BaselineMetrics,
+    CitationAudit,
     CompetitorInsight,
+    MapReduceStats,
     PainPointItem,
     ProductReviewsPayload,
     ReviewIdAudit,
@@ -12,7 +14,9 @@ from app.schemas.insight import (
 
 __all__ = [
     "BaselineMetrics",
+    "CitationAudit",
     "CompetitorInsight",
+    "MapReduceStats",
     "PainPointItem",
     "ProductReviewsPayload",
     "ReviewIdAudit",

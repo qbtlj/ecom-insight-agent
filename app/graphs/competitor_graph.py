@@ -22,6 +22,14 @@ from langgraph.types import Send
 from openai import AsyncOpenAI
 
 from app.core.config import settings
+from app.pipelines.map_reduce import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_MAP_REDUCE_THRESHOLD,
+    DEFAULT_MAX_BATCH_CONCURRENCY,
+    BatchAnalyzer,
+    InsightReducer,
+    analyze_competitor_map_reduce,
+)
 from app.pipelines.serial_baseline import (
     DEFAULT_TEMPERATURE,
     TARGET_SKUS,
@@ -63,7 +71,7 @@ class CompetitorGraphState(TypedDict):
 
     skus: list[str]
     competitor_payloads: list[dict[str, Any]]  # 存放待扇出的列表，WorkerState对象列表
-    insights: Annotated[list[dict[str, Any]], operator.add]  # 用到Annotated[list..., operator.add], 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
+    insights: Annotated[list[dict[str, Any]], operator.add]  # 用 Annotated + operator.add 声明 Reducer, 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
     step_metrics: Annotated[list[dict[str, Any]], operator.add]
     report_markdown: str
     synthesis_metrics: dict[str, Any]
@@ -163,10 +171,12 @@ def worker_state_to_payload(state: WorkerState) -> ProductReviewsPayload:
     )
 
 
-def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:  #  # 🔺 扇出
+def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:  # 🔺 扇出
     """动态扇出：为每个竞品负载生成一个 Send 任务。"""
     payloads = state.get("competitor_payloads", [])
-    return [Send("analyze_competitor", payload) for payload in payloads]  # payloads 有几条，就构造几个指向 "analyze_competitor" 的 Send
+    # payloads 有几条，就构造几个指向 "analyze_competitor" 的 Send
+    # Send("analyze_competitor", payload) 送去给analyze_competitor这个目标节点名，WorkState对象
+    return [Send("analyze_competitor", payload) for payload in payloads]  
 
 
 def _to_insight_dict(item: dict[str, Any] | CompetitorInsight) -> dict[str, Any]:
@@ -192,6 +202,15 @@ def build_competitor_graph(
     reviews_loader: ReviewsLoader | None = None,
     analyzer: CompetitorAnalyzer | None = None,
     synthesizer: ReportSynthesizer | None = None,
+    use_map_reduce: bool = False,
+    map_reduce_threshold: int = DEFAULT_MAP_REDUCE_THRESHOLD,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_batch_concurrency: int = DEFAULT_MAX_BATCH_CONCURRENCY,
+    enable_noise_filter: bool = True,
+    use_llm_reduce: bool | None = None,
+    batch_analyzer: BatchAnalyzer | None = None,
+    reducer: InsightReducer | None = None,
+    allow_retry_on_empty_evidence: bool = True,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """构建并编译用于并行竞品分析的 LangGraph StateGraph。
 
@@ -210,6 +229,16 @@ def build_competitor_graph(
             默认复用 `load_competitor_reviews`（显式列投影，排除 aspect_hint）。
         analyzer: 可选的异步单竞品分析函数（用于单元测试注入 Mock）。
         synthesizer: 可选的异步报告汇总函数（用于单元测试注入 Mock）。
+        🔺 use_map_reduce: 是否在 `analyze_competitor_node` 中启用自适应 Map-Reduce
+            与 `review_id` 确定性硬护栏（默认 False，完全兼容 Day 10 原有逻辑）。
+        map_reduce_threshold: 触发 Map-Reduce 的评论条数阈值（默认 60）。
+        batch_size: Map 阶段每批最大评论条数（默认 30）。
+        max_batch_concurrency: 单个 SKU 内 Map 批次的并发上限（默认 4）。
+        enable_noise_filter: 是否启用 4-5 星极短水评前置降噪（默认 True）。
+        use_llm_reduce: Reduce 阶段是否调用 LLM 润色（None 时自动判断）。
+        batch_analyzer: 可选的 Map 单批次分析函数（用于单元测试注入 Mock）。
+        reducer: 可选的 Reduce 归纳函数（用于单元测试注入 Mock）。
+        allow_retry_on_empty_evidence: 当全部引用证据被护栏洗空时是否允许重试一次。
     """
     if max_concurrency < 1:
         raise ValueError(f"max_concurrency 必须 >= 1，当前为 {max_concurrency}")
@@ -222,6 +251,8 @@ def build_competitor_graph(
     bound_tracer = _BoundTracer(base_tracer, parent_trace_context)
     semaphore = asyncio.Semaphore(max_concurrency)
     loader = reviews_loader if reviews_loader is not None else load_competitor_reviews
+    # 记录本次加载的全部 SKU 评论 ID，供硬护栏区分跨 SKU 错引与幻觉编号
+    all_loaded_review_ids: set[str] = set()
 
     llm_client = client
     llm_model = model
@@ -252,6 +283,9 @@ def build_competitor_graph(
         ) as span:
             payloads = await loader(skus)
             worker_payloads = [payload_to_worker_state(p) for p in payloads]
+            all_loaded_review_ids.clear()
+            for wp in worker_payloads:
+                all_loaded_review_ids.update(r["review_id"] for r in wp["reviews"])
             duration = round(time.perf_counter() - t0, 3)
             total_reviews = sum(len(wp["reviews"]) for wp in worker_payloads)
             span.update(
@@ -276,7 +310,52 @@ def build_competitor_graph(
         # 有N个sku要分析，就会有N个Send，就会有N个analyze_competitor_node要跑，N太大，那并发就会很大
         # 为了避免并发太大，所以加了 asyncio.Semaphore(max_concurrency)来设置并发上限
         async with semaphore:
-            if analyzer is not None:
+            if use_map_reduce:
+                payload = worker_state_to_payload(state)
+                needs_llm_for_sku = (
+                    (len(payload.reviews) > map_reduce_threshold and batch_analyzer is None)
+                    or (len(payload.reviews) <= map_reduce_threshold and analyzer is None)
+                    or (use_llm_reduce is True and reducer is None)
+                )
+                active_client: AsyncOpenAI | None = llm_client
+                active_model: str | None = llm_model
+                if needs_llm_for_sku and (active_client is None or not active_model):
+                    active_client, active_model = _get_llm()
+
+                async def _wrapped_direct(
+                    direct_payload: ProductReviewsPayload,
+                ) -> tuple[dict[str, Any] | CompetitorInsight, dict[str, Any] | StepMetrics]:
+                    assert analyzer is not None
+                    return await analyzer(payload_to_worker_state(direct_payload))
+                """
+                use_map_reduce设为True时，走analyze_competitor_map_reduce
+                当 SKU 的原始评论数 > map_reduce_threshold, 才走Map-Reduce 分批模式，否则走直通模式
+                这里的Map-Reduce 分批模式不是指原先的分析竞品节点的Map和归并，
+                而是评论分批，分得n批，大模型n次去分析带有对应批次评论的sku，得到n个BatchAnalysisResult，这是Map阶段。
+                把 Map 产出的 N 份分散局部结果，浓缩成 1 份全局最终结果，这是Reduce阶段。
+                """
+                mr_result = await analyze_competitor_map_reduce(
+                    payload,
+                    client=active_client,
+                    model=active_model,
+                    temperature=temperature,
+                    map_reduce_threshold=map_reduce_threshold,
+                    batch_size=batch_size,
+                    max_batch_concurrency=max_batch_concurrency,
+                    enable_noise_filter=enable_noise_filter,
+                    use_llm_reduce=use_llm_reduce,
+                    all_db_review_ids=set(all_loaded_review_ids)
+                    if all_loaded_review_ids
+                    else None,
+                    tracer=bound_tracer,
+                    batch_analyzer=batch_analyzer,
+                    direct_analyzer=_wrapped_direct if analyzer is not None else None,
+                    reducer=reducer,
+                    allow_retry_on_empty_evidence=allow_retry_on_empty_evidence,
+                )
+                insight_dict = mr_result.insight.model_dump(mode="json")
+                metric_dict = mr_result.metrics.model_dump(mode="json")
+            elif analyzer is not None:
                 t0 = time.perf_counter()
                 with bound_tracer.start_observation(
                     f"analyze_{sku}",
@@ -465,6 +544,11 @@ async def run_competitor_graph(
     temperature: float = DEFAULT_TEMPERATURE,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     enable_langfuse: bool = True,
+    use_map_reduce: bool = False,
+    map_reduce_threshold: int = DEFAULT_MAP_REDUCE_THRESHOLD,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_batch_concurrency: int = DEFAULT_MAX_BATCH_CONCURRENCY,
+    enable_noise_filter: bool = True,
 ) -> SerialBaselineResult:
     """端到端执行编译后的并行 LangGraph 工作流，并记录追踪与指标。"""
     client, model, safe_base_url = _create_llm_client()
@@ -500,6 +584,11 @@ async def run_competitor_graph(
                 max_concurrency=max_concurrency,
                 tracer=tracer,
                 parent_trace_context=tracer.root_trace_context,
+                use_map_reduce=use_map_reduce,
+                map_reduce_threshold=map_reduce_threshold,
+                batch_size=batch_size,
+                max_batch_concurrency=max_batch_concurrency,
+                enable_noise_filter=enable_noise_filter,
             )
             final_state = await graph.ainvoke(
                 {

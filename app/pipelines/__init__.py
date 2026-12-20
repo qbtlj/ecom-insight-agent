@@ -1,3 +1,19 @@
+from app.pipelines.map_reduce import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_MAP_REDUCE_THRESHOLD,
+    DEFAULT_MAX_BATCH_CONCURRENCY,
+    BatchAnalysisResult,
+    BatchPainPoint,
+    MapReduceAnalysisResult,
+    ReducePolishOutput,
+    analyze_competitor_map_reduce,
+    chunk_reviews,
+    estimate_messages_tokens,
+    estimate_tokens,
+    filter_noise_reviews,
+    normalize_dimension,
+    validate_and_sanitize_citations,
+)
 from app.pipelines.serial_baseline import (
     DEFAULT_TEMPERATURE,
     TARGET_SKUS,
@@ -8,10 +24,24 @@ from app.pipelines.serial_baseline import (
 )
 
 __all__ = [
+    "BatchAnalysisResult",
+    "BatchPainPoint",
+    "DEFAULT_BATCH_SIZE",
+    "DEFAULT_MAP_REDUCE_THRESHOLD",
+    "DEFAULT_MAX_BATCH_CONCURRENCY",
     "DEFAULT_TEMPERATURE",
+    "MapReduceAnalysisResult",
+    "ReducePolishOutput",
     "TARGET_SKUS",
     "TRACE_NAME",
+    "analyze_competitor_map_reduce",
     "audit_review_ids",
+    "chunk_reviews",
+    "estimate_messages_tokens",
+    "estimate_tokens",
+    "filter_noise_reviews",
     "load_competitor_reviews",
+    "normalize_dimension",
     "run_serial_baseline",
+    "validate_and_sanitize_citations",
 ]

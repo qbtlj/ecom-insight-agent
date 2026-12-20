@@ -34,6 +34,17 @@ class PainPointItem(BaseModel):  # 单条痛点项，是 在LLM 结构化输出�
         ..., description="严重度：high / medium / low"
     )
     mention_estimate: int = Field(..., ge=0, description="估算提及条数")
+    exact_mention_count: int | None = Field(
+        default=None,
+        ge=0,
+        description="由 Python 对 evidence_review_ids 去重校验后计算的精确命中数",
+    )
+    mention_ratio: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="精确命中数占该 SKU 总评论数的比例（0~1）",
+    )
     evidence_review_ids: list[str] = Field(
         default_factory=list,
         description="支撑该痛点的原始 review_id 列表",
@@ -72,6 +83,39 @@ class CompetitorInsight(BaseModel):  # 单竞品洞察，是 在LLM 结构化输
     top_strengths: list[str] = Field(default_factory=list)
 
 
+class CitationAudit(BaseModel):  # 单竞品 review_id 确定性硬护栏拦截统计
+    total_cited: int = Field(..., ge=0, description="清洗前引用的去重 review_id 总数")
+    valid_count: int = Field(..., ge=0, description="属于当前 SKU 的合法 review_id 数")
+    hallucinated_ids: list[str] = Field(
+        default_factory=list, description="数据库中完全不存在的幻觉编号"
+    )
+    cross_sku_ids: list[str] = Field(
+        default_factory=list, description="数据库存在但属于其他 SKU 的跨商品错引编号"
+    )
+    pass_rate: float = Field(
+        ..., ge=0.0, le=1.0, description="合法引用通过率（valid_count / total_cited）"
+    )
+
+
+class MapReduceStats(BaseModel):  # 单竞品 Map-Reduce 降噪与分批压缩统计
+    used_map_reduce: bool = Field(..., description="是否触发了 Map-Reduce 分批模式")
+    total_reviews: int = Field(..., ge=0, description="原始评论总数（降噪过滤前）")
+    filtered_noise_count: int = Field(
+        ..., ge=0, description="前置降噪过滤掉的水评条数"
+    )
+    batch_count: int = Field(..., ge=0, description="切分批次数（直通模式通常为 1）")
+    batch_size: int = Field(..., ge=1, description="每批最大评论条数")
+    max_single_prompt_tokens_est: int = Field(
+        ..., ge=0, description="实际执行中单次 Prompt 估算最大 Token 数"
+    )
+    full_prompt_tokens_est: int = Field(
+        ..., ge=0, description="全量评论一次性塞入时的 Prompt 估算 Token 数"
+    )
+    peak_token_reduction_pct: float = Field(
+        ..., description="峰值 Prompt Token 压降比例（0~1 小数，如 0.85 表示压降 85%）"
+    )
+
+
 class StepMetrics(BaseModel):  # 单步耗时与 token
     step: str
     duration_seconds: float = Field(..., ge=0)
@@ -80,6 +124,8 @@ class StepMetrics(BaseModel):  # 单步耗时与 token
     total_tokens: int = Field(default=0, ge=0)
     model: str | None = None  # 用于后续区分 LLM 耗时和读库耗时
     attempts: int = Field(default=1, ge=1)
+    citation_audit: CitationAudit | None = None
+    map_reduce_stats: MapReduceStats | None = None
 
 """
 举例（假设只有 SKU-A、SKU-B 两个商品）
@@ -128,7 +174,7 @@ class SkuAuditDetail(BaseModel):  # 单个 SKU 的明细项、ReviewIdAudit、Sk
     validity_rate: float
 
 
-class ReviewIdAudit(BaseModel):  # 总表
+class ReviewIdAudit(BaseModel):  # 本次参评 SKU 的评论池，总表
     total_cited: int  # 包括了不存在于数据库的统计。
     valid_cited: int  # 数据库中存在的
     invalid_cited: list[str] = Field(default_factory=list)
