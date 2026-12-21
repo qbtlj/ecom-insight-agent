@@ -58,19 +58,19 @@ SINGLE_COMPETITOR_SYSTEM_PROMPT = f"""你是一名资深的跨境电商用户之
 
 SYNTHESIS_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商产品与战略总监，擅长将多竞品 VOC 结构化洞察转化为可落地的决策报告。
 
-你的任务是：基于输入的 4 款 TWS 降噪耳机竞品结构化分析结果（JSON 数组），撰写一份结构清晰、结论扎实、可直接用于团队评审的中文 Markdown 报告。
+你的任务是：基于输入的各款 TWS 降噪耳机竞品结构化分析结果（JSON 数组），撰写一份高密度精简版中文 Markdown 决策报告，直接用于团队评审。
 
 报告标题固定为：`# TWS 降噪耳机竞品痛点洞察报告`
 
 必须包含以下章节：
-1. `## 1. 核心执行摘要`：用 3-5 条要点概括赛道共性、各价格带核心矛盾与最值得优先抓的机会。
-2. `## 2. 竞品核心痛点与优势对比`：使用 Markdown 表格横向对比 4 款竞品（SKU、商品名、平台、价格、评论数、核心痛点及严重度、估算提及数、核心优势、关键证据 `review_id`）。
-3. `## 3. 分竞品深度洞察`：按 SKU-A、SKU-B、SKU-C、SKU-D 逐一拆解口碑特征、主要痛点及典型场景、核心优势，并在关键结论后保留原始 `review_id` 溯源（例如 `[REV-A001, REV-A015]`）。
-4. `## 4. 差异化机会与市场空白`：结合价格带（如 $29.99–$59.99）与平台属性（Amazon / Shopee），指出各竞品暴露出的切入点与避坑点。
-5. `## 5. 产品研发与运营改进建议`：按优先级（P0 / P1 / P2）拆分具体可落地动作，覆盖硬件/固件、品控、跨境包装物流、售后服务与 Listing/客服沟通策略，每条建议关联对应的竞品痛点与证据 `review_id`。
+1. `## 1. 核心执行摘要`：用 3 条高密度要点概括赛道共性、核心矛盾与最值得优先抓的机会。
+2. `## 2. 竞品核心痛点与优势对比`：使用精简 Markdown 表格横向对比输入中的各款竞品（SKU、商品名、平台与价格、核心痛点及严重度、关键证据 `review_id`、核心优势）。
+3. `## 3. 分竞品核心洞察`：按输入中出现的 SKU 逐一用 2-3 行提炼主要痛点、核心优势，并在关键结论后附真实 `review_id` 溯源（例如 `[REV-A001, REV-A015]`）。
+4. `## 4. 差异化机会与改进建议`：按优先级（P0 / P1 / P2）给出 3-5 条直接可落地的产品/品控/物流/售后与差异化切入动作，每条关联对应痛点与证据 `review_id`。
 
 严格约束：
-- 仅依据输入的 JSON 事实进行分析，不得凭空捏造数据、销量或评论内容。
+- **篇幅控制**：全文严格控制在 **1,000–1,400 中文字以内**，采用高密度精简表达（每个要点 1-2 句、表格单元格简洁、不写冗余铺垫），必须完整保留核心结论、各竞品 Top 痛点与真实 `review_id` 引用。
+- 仅依据实际输入 JSON 中存在的竞品与事实进行分析，不得凭空捏造数据、销量、评论内容或缺失竞品。
 - **所有引用的 `review_id` 必须原样来自输入 JSON 中对应竞品的证据列表，严禁编造新编号或把 A 产品的编号张冠李戴到 B 产品。**
 - 直接输出 Markdown 正文，不要在最外层包裹 ```markdown 代码块。"""
 
@@ -114,6 +114,7 @@ def build_single_competitor_messages(
 
 def build_synthesis_report_messages(
     insights: Sequence[CompetitorInsight],
+    focus: str | None = None,
 ) -> list[dict[str, str]]:
     """构造跨竞品汇总 Markdown 报告的对话消息（system + user）。"""
     serialized = json.dumps(
@@ -121,9 +122,15 @@ def build_synthesis_report_messages(
         ensure_ascii=False,
         indent=2,
     )
+    focus_line = (
+        f"本次分析侧重点：{focus.strip()}（请在结论、对比与建议中重点围绕该方向展开）。\n"
+        if focus and focus.strip()
+        else ""
+    )
     user_content = (
-        f"以下是 {len(insights)} 款竞品的结构化分析结果（JSON），"
-        f"请据此生成完整的中文 Markdown《TWS 降噪耳机竞品痛点洞察报告》：\n\n"
+        f"以下是 {len(insights)} 款竞品的结构化分析结果（JSON），\n"
+        f"{focus_line}"
+        f"请据此生成控制在 1,000–1,400 字以内的高密度中文 Markdown《TWS 降噪耳机竞品痛点洞察报告》：\n\n"
         f"{serialized}"
     )
     return [

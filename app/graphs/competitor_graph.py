@@ -14,8 +14,9 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -53,6 +54,7 @@ from app.schemas.insight import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONCURRENCY = 4
+DEFAULT_ANALYSIS_FOCUS = "综合痛点与竞品对比"
 PARALLEL_TRACE_NAME = "parallel_competitor_graph"
 
 ReviewsLoader = Callable[[Sequence[str]], Awaitable[list[ProductReviewsPayload]]]
@@ -70,9 +72,11 @@ class CompetitorGraphState(TypedDict):
     """在加载、扇出归并与汇总节点之间共享的主图状态。"""
 
     skus: list[str]
+    focus: NotRequired[str]  # 可选分析侧重点，默认 "综合痛点与竞品对比"
     competitor_payloads: list[dict[str, Any]]  # 存放待扇出的列表，WorkerState对象列表
     insights: Annotated[list[dict[str, Any]], operator.add]  # 用 Annotated + operator.add 声明 Reducer, 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
     step_metrics: Annotated[list[dict[str, Any]], operator.add]
+    failed_skus: NotRequired[Annotated[list[dict[str, Any]], operator.add]]  # 记录单路失败 SKU，支持 Partial Success
     report_markdown: str
     synthesis_metrics: dict[str, Any]
 
@@ -139,6 +143,16 @@ class _BoundTracer:
             trace_context=effective_ctx,
         ) as obs:
             yield obs
+
+
+def _emit_stream_event(event: str, data: dict[str, Any]) -> None:
+    """安全发射 LangGraph 自定义流事件；非流式或无 writer 时静默忽略。"""
+    try:
+        writer = get_stream_writer()
+        if writer is not None:
+            writer({"event": event, "data": data})
+    except RuntimeError:
+        return
 
 
 def payload_to_worker_state(payload: ProductReviewsPayload) -> WorkerState:
@@ -211,6 +225,7 @@ def build_competitor_graph(
     batch_analyzer: BatchAnalyzer | None = None,
     reducer: InsightReducer | None = None,
     allow_retry_on_empty_evidence: bool = True,
+    stream_report: bool = False,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """构建并编译用于并行竞品分析的 LangGraph StateGraph。
 
@@ -275,6 +290,7 @@ def build_competitor_graph(
         state: CompetitorGraphState,
     ) -> dict[str, Any]:
         skus = list(state.get("skus") or TARGET_SKUS)
+        focus = str(state.get("focus") or DEFAULT_ANALYSIS_FOCUS)
         t0 = time.perf_counter()
         with bound_tracer.start_observation(
             "load_reviews",
@@ -301,116 +317,174 @@ def build_competitor_graph(
             len(worker_payloads),
             duration,
         )
+        # 发射任务规划事件，告知前端即将并发分析的 SKU 清单与侧重点
+        _emit_stream_event(
+            "plan",
+            {
+                "skus": [wp["sku"] for wp in worker_payloads],
+                "total_skus": len(worker_payloads),
+                "focus": focus,
+            },
+        )
         return {"competitor_payloads": worker_payloads}
+
+    async def _run_single_sku(state: WorkerState) -> tuple[dict[str, Any], dict[str, Any]]:
+        """执行单个 SKU 的实际分析逻辑（Map-Reduce / 自定义 Mock / 默认直通）。"""
+        sku = state["sku"]
+        if use_map_reduce:
+            payload = worker_state_to_payload(state)
+            needs_llm_for_sku = (
+                (len(payload.reviews) > map_reduce_threshold and batch_analyzer is None)  
+                or (len(payload.reviews) <= map_reduce_threshold and analyzer is None)
+                or (use_llm_reduce is True and reducer is None)  # batch_analyzer、analyzer、reducer这3个是单元测试时用到
+            )
+            active_client: AsyncOpenAI | None = llm_client
+            active_model: str | None = llm_model
+            if needs_llm_for_sku and (active_client is None or not active_model):
+                active_client, active_model = _get_llm()
+
+            async def _wrapped_direct(
+                direct_payload: ProductReviewsPayload,
+            ) -> tuple[dict[str, Any] | CompetitorInsight, dict[str, Any] | StepMetrics]:
+                assert analyzer is not None
+                return await analyzer(payload_to_worker_state(direct_payload))
+            """
+            use_map_reduce设为True时，走analyze_competitor_map_reduce
+            当 SKU 的原始评论数 > map_reduce_threshold, 才走Map-Reduce 分批模式，否则走直通模式
+            这里的Map-Reduce 分批模式不是指原先的分析竞品节点的Map和归并，
+            而是评论分批，分得n批，大模型n次去分析带有对应批次评论的sku，得到n个BatchAnalysisResult，这是Map阶段。
+            把 Map 产出的 N 份分散局部结果，浓缩成 1 份全局最终结果，这是Reduce阶段。
+            """
+            mr_result = await analyze_competitor_map_reduce(
+                payload,
+                client=active_client,
+                model=active_model,
+                temperature=temperature,
+                map_reduce_threshold=map_reduce_threshold,
+                batch_size=batch_size,
+                max_batch_concurrency=max_batch_concurrency,
+                enable_noise_filter=enable_noise_filter,
+                use_llm_reduce=use_llm_reduce,
+                all_db_review_ids=set(all_loaded_review_ids)
+                if all_loaded_review_ids
+                else None,
+                tracer=bound_tracer,
+                batch_analyzer=batch_analyzer,
+                direct_analyzer=_wrapped_direct if analyzer is not None else None,
+                reducer=reducer,
+                allow_retry_on_empty_evidence=allow_retry_on_empty_evidence,
+            )
+            return (
+                mr_result.insight.model_dump(mode="json"),
+                mr_result.metrics.model_dump(mode="json"),
+            )
+
+        if analyzer is not None:
+            t0 = time.perf_counter()
+            with bound_tracer.start_observation(
+                f"analyze_{sku}",
+                as_type="generation",
+                input_data={"sku": sku, "review_count": len(state["reviews"])},
+                model=llm_model or "custom-analyzer",
+                model_parameters={"temperature": temperature},
+                metadata={"sku": sku, "mocked": True},
+            ) as gen:
+                raw_insight, raw_metric = await analyzer(state)
+                insight_dict = _to_insight_dict(raw_insight)
+                metric_dict = _to_metrics_dict(raw_metric)
+                gen.update(
+                    output=insight_dict,
+                    usage_details={
+                        "input": metric_dict["prompt_tokens"],
+                        "output": metric_dict["completion_tokens"],
+                        "total": metric_dict["total_tokens"],
+                    },
+                    metadata={
+                        "duration_seconds": round(time.perf_counter() - t0, 3),
+                        "pain_point_count": len(insight_dict.get("top_pain_points", [])),
+                    },
+                )
+            return insight_dict, metric_dict
+
+        payload = worker_state_to_payload(state)
+        active_client, active_model = _get_llm()
+        logger.info(
+            "[parallel] Analyzing %s (%s, %d reviews)...",
+            payload.sku,
+            payload.product_name,
+            len(payload.reviews),
+        )
+        insight_obj, metric_obj = await _analyze_single_competitor(
+            active_client,
+            model=active_model,
+            payload=payload,
+            temperature=temperature,
+            tracer=bound_tracer,  # type: ignore[arg-type]
+        )
+        logger.info(
+            "[parallel] Finished %s in %.2fs (tokens=%d: in=%d, out=%d).",
+            metric_obj.step,
+            metric_obj.duration_seconds,
+            metric_obj.total_tokens,
+            metric_obj.prompt_tokens,
+            metric_obj.completion_tokens,
+        )
+        return insight_obj.model_dump(mode="json"), metric_obj.model_dump(mode="json")
 
     async def analyze_competitor_node(
         state: WorkerState,  # LangGraph 自动把每个 Send 携带的 WorkerState 传入
     ) -> dict[str, Any]:
         sku = state["sku"]
+        review_count = len(state["reviews"])
+        mode = (
+            "map_reduce"
+            if (use_map_reduce and review_count > map_reduce_threshold)
+            else "direct"
+        )
         # 有N个sku要分析，就会有N个Send，就会有N个analyze_competitor_node要跑，N太大，那并发就会很大
         # 为了避免并发太大，所以加了 asyncio.Semaphore(max_concurrency)来设置并发上限
         async with semaphore:
-            if use_map_reduce:
-                payload = worker_state_to_payload(state)
-                needs_llm_for_sku = (
-                    (len(payload.reviews) > map_reduce_threshold and batch_analyzer is None)
-                    or (len(payload.reviews) <= map_reduce_threshold and analyzer is None)
-                    or (use_llm_reduce is True and reducer is None)
-                )
-                active_client: AsyncOpenAI | None = llm_client
-                active_model: str | None = llm_model
-                if needs_llm_for_sku and (active_client is None or not active_model):
-                    active_client, active_model = _get_llm()
-
-                async def _wrapped_direct(
-                    direct_payload: ProductReviewsPayload,
-                ) -> tuple[dict[str, Any] | CompetitorInsight, dict[str, Any] | StepMetrics]:
-                    assert analyzer is not None
-                    return await analyzer(payload_to_worker_state(direct_payload))
-                """
-                use_map_reduce设为True时，走analyze_competitor_map_reduce
-                当 SKU 的原始评论数 > map_reduce_threshold, 才走Map-Reduce 分批模式，否则走直通模式
-                这里的Map-Reduce 分批模式不是指原先的分析竞品节点的Map和归并，
-                而是评论分批，分得n批，大模型n次去分析带有对应批次评论的sku，得到n个BatchAnalysisResult，这是Map阶段。
-                把 Map 产出的 N 份分散局部结果，浓缩成 1 份全局最终结果，这是Reduce阶段。
-                """
-                mr_result = await analyze_competitor_map_reduce(
-                    payload,
-                    client=active_client,
-                    model=active_model,
-                    temperature=temperature,
-                    map_reduce_threshold=map_reduce_threshold,
-                    batch_size=batch_size,
-                    max_batch_concurrency=max_batch_concurrency,
-                    enable_noise_filter=enable_noise_filter,
-                    use_llm_reduce=use_llm_reduce,
-                    all_db_review_ids=set(all_loaded_review_ids)
-                    if all_loaded_review_ids
-                    else None,
-                    tracer=bound_tracer,
-                    batch_analyzer=batch_analyzer,
-                    direct_analyzer=_wrapped_direct if analyzer is not None else None,
-                    reducer=reducer,
-                    allow_retry_on_empty_evidence=allow_retry_on_empty_evidence,
-                )
-                insight_dict = mr_result.insight.model_dump(mode="json")
-                metric_dict = mr_result.metrics.model_dump(mode="json")
-            elif analyzer is not None:
-                t0 = time.perf_counter()
-                with bound_tracer.start_observation(
-                    f"analyze_{sku}",
-                    as_type="generation",
-                    input_data={
+            t_agent = time.perf_counter()
+            _emit_stream_event(
+                "agent_start",
+                {"sku": sku, "review_count": review_count, "mode": mode},
+            )
+            try:
+                insight_dict, metric_dict = await _run_single_sku(state)
+            except asyncio.CancelledError:
+                # 客户端断连取消时必须向上透传，立刻停止该子 Agent
+                raise
+            except Exception as exc:
+                # 单路子 Agent 异常时降级为 failed，不拖垮其余竞品（Partial Success）
+                elapsed_sec = round(time.perf_counter() - t_agent, 3)
+                logger.warning("[parallel] %s 分析失败并降级跳过 (%.2fs): %s", sku, elapsed_sec, exc)
+                _emit_stream_event(
+                    "agent_done",
+                    {
                         "sku": sku,
-                        "review_count": len(state["reviews"]),
+                        "status": "failed",
+                        "elapsed_sec": elapsed_sec,
+                        "result": None,
+                        "error": str(exc),
                     },
-                    model=llm_model or "custom-analyzer",
-                    model_parameters={"temperature": temperature},
-                    metadata={"sku": sku, "mocked": True},
-                ) as gen:
-                    raw_insight, raw_metric = await analyzer(state)
-                    insight_dict = _to_insight_dict(raw_insight)
-                    metric_dict = _to_metrics_dict(raw_metric)
-                    gen.update(
-                        output=insight_dict,
-                        usage_details={
-                            "input": metric_dict["prompt_tokens"],
-                            "output": metric_dict["completion_tokens"],
-                            "total": metric_dict["total_tokens"],
-                        },
-                        metadata={
-                            "duration_seconds": round(time.perf_counter() - t0, 3),
-                            "pain_point_count": len(
-                                insight_dict.get("top_pain_points", [])
-                            ),
-                        },
-                    )
-            else:
-                payload = worker_state_to_payload(state)
-                active_client, active_model = _get_llm()
-                logger.info(
-                    "[parallel] Analyzing %s (%s, %d reviews)...",
-                    payload.sku,
-                    payload.product_name,
-                    len(payload.reviews),
                 )
-                insight_obj, metric_obj = await _analyze_single_competitor(
-                    active_client,
-                    model=active_model,
-                    payload=payload,
-                    temperature=temperature,
-                    tracer=bound_tracer,  # type: ignore[arg-type]
-                )
-                insight_dict = insight_obj.model_dump(mode="json")
-                metric_dict = metric_obj.model_dump(mode="json")
-                logger.info(
-                    "[parallel] Finished %s in %.2fs (tokens=%d: in=%d, out=%d).",
-                    metric_obj.step,
-                    metric_obj.duration_seconds,
-                    metric_obj.total_tokens,
-                    metric_obj.prompt_tokens,
-                    metric_obj.completion_tokens,
-                )
+                return {
+                    "insights": [],
+                    "step_metrics": [],
+                    "failed_skus": [{"sku": sku, "error": str(exc)}],
+                }
+
+            elapsed_sec = round(time.perf_counter() - t_agent, 3)
+            _emit_stream_event(
+                "agent_done",
+                {
+                    "sku": sku,
+                    "status": "ok",
+                    "elapsed_sec": elapsed_sec,
+                    "result": insight_dict,
+                    "error": None,
+                },
+            )
 
         return {  # 返回单元素列表 {"insights": [insight_dict], "step_metrics": [metric_dict]}，交由 operator.add 拼接回主状态。
             "insights": [insight_dict],
@@ -421,12 +495,26 @@ def build_competitor_graph(
         state: CompetitorGraphState,
     ) -> dict[str, Any]:
         raw_insights = state.get("insights", [])
+        failed_list = state.get("failed_skus", [])
+        focus = str(state.get("focus") or DEFAULT_ANALYSIS_FOCUS)
         sorted_insights = [
             CompetitorInsight.model_validate(item)
             for item in sorted(raw_insights, key=lambda x: str(x["sku"]))
         ]
 
-        if synthesizer is not None:
+        # 通知前端进入最终汇总阶段，汇报成功与失败竞品数
+        _emit_stream_event(
+            "synthesis_start",
+            {"completed_skus": len(sorted_insights), "failed_skus": len(failed_list)},
+        )
+        t_synth = time.perf_counter()
+
+        if not sorted_insights:
+            report_md = "# TWS 降噪耳机竞品痛点洞察报告\n\n本次所有竞品分析均失败，未能生成对比报告。"
+            metric_dict = StepMetrics(step="synthesize_report", duration_seconds=0.0).model_dump(
+                mode="json"
+            )
+        elif synthesizer is not None:
             t0 = time.perf_counter()
             with bound_tracer.start_observation(
                 "synthesize_report",
@@ -460,12 +548,20 @@ def build_competitor_graph(
                 len(sorted_insights),
                 ", ".join(item.sku for item in sorted_insights),
             )
+            # 流式接口场景下逐块推送 report_chunk，供前端实时打字机渲染
+            delta_cb = (
+                (lambda delta: _emit_stream_event("report_chunk", {"delta": delta}))
+                if stream_report
+                else None
+            )
             report_md, metric_obj = await _synthesize_report(
                 active_client,
                 model=active_model,
                 insights=sorted_insights,
                 temperature=temperature,
                 tracer=bound_tracer,  # type: ignore[arg-type]
+                focus=focus,
+                on_delta=delta_cb,
             )
             metric_dict = metric_obj.model_dump(mode="json")
             logger.info(
@@ -476,6 +572,11 @@ def build_competitor_graph(
                 metric_obj.completion_tokens,
             )
 
+        elapsed_sec = round(time.perf_counter() - t_synth, 3)
+        _emit_stream_event(
+            "report_done",
+            {"report_markdown": report_md, "elapsed_sec": elapsed_sec},
+        )
         return {
             "report_markdown": report_md,
             "synthesis_metrics": metric_dict,

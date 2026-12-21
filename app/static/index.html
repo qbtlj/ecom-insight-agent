@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>电商评论痛点挖掘与竞品洞察平台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+  <style>
+    /* Markdown 报告区基础排版样式（替代 Tailwind typography 插件，保持零构建轻量） */
+    .markdown-body { color: #1e293b; line-height: 1.75; font-size: 0.95rem; }
+    .markdown-body h1 { font-size: 1.55rem; font-weight: 700; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.5rem; margin: 0 0 1rem; }
+    .markdown-body h2 { font-size: 1.2rem; font-weight: 700; color: #0f172a; margin: 1.5rem 0 0.65rem; padding-left: 0.6rem; border-left: 3px solid #2563eb; }
+    .markdown-body h3 { font-size: 1.02rem; font-weight: 600; color: #1e293b; margin: 1.1rem 0 0.45rem; }
+    .markdown-body p { margin: 0.6rem 0; }
+    .markdown-body ul, .markdown-body ol { margin: 0.5rem 0 0.85rem; padding-left: 1.4rem; }
+    .markdown-body ul { list-style-type: disc; }
+    .markdown-body ol { list-style-type: decimal; }
+    .markdown-body li { margin: 0.3rem 0; }
+    .markdown-body strong { color: #0f172a; font-weight: 600; }
+    .markdown-body code { background: #f1f5f9; color: #1d4ed8; padding: 0.1rem 0.35rem; border-radius: 0.25rem; font-size: 0.86em; }
+    .markdown-body blockquote { border-left: 3px solid #cbd5e1; padding-left: 0.9rem; color: #475569; margin: 0.8rem 0; }
+    .markdown-body table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 0.875rem; display: block; overflow-x: auto; }
+    .markdown-body th, .markdown-body td { border: 1px solid #e2e8f0; padding: 0.55rem 0.7rem; text-align: left; vertical-align: top; }
+    .markdown-body th { background: #f8fafc; font-weight: 600; color: #0f172a; white-space: nowrap; }
+    .markdown-body tr:nth-child(even) td { background: #fcfdff; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen antialiased">
+  <!-- 顶部标题栏 -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+    <div class="max-w-[1440px] mx-auto px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-blue-600 text-white font-bold flex items-center justify-center shadow-sm">
+          EI
+        </div>
+        <div>
+          <h1 class="text-base font-bold text-slate-900 leading-tight">电商评论痛点挖掘与竞品洞察</h1>
+          <p class="text-xs text-slate-500">LangGraph 并行 Multi-Agent · 自适应 Map-Reduce · SSE 实时事件流</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 text-xs text-slate-500">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 font-medium">
+          <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          TWS 主动降噪耳机仿真库
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- 主体左右分栏：左侧 35% 控制与实时进度 / 右侧 65% 洞察报告区 -->
+  <main class="max-w-[1440px] mx-auto px-5 py-5 flex flex-col lg:flex-row gap-5 items-start">
+    <!-- 左侧控制与实时进度栏（35%） -->
+    <aside class="w-full lg:w-[35%] space-y-4">
+      <!-- 1. 一键快捷场景预设 -->
+      <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-sm font-semibold text-slate-900">一键快捷场景</h2>
+          <span class="text-xs text-slate-400">点击自动填充并启动</span>
+        </div>
+        <div id="presets-container" class="space-y-2.5">
+          <div class="text-xs text-slate-400 py-2">正在加载预设场景...</div>
+        </div>
+      </section>
+
+      <!-- 2. 参数配置与操作按钮 -->
+      <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-4">
+        <div>
+          <label class="block text-sm font-semibold text-slate-900 mb-2">选择竞品 SKU</label>
+          <div id="sku-options" class="grid grid-cols-1 gap-2">
+            <div class="text-xs text-slate-400 py-1">正在加载可用竞品...</div>
+          </div>
+        </div>
+
+        <div>
+          <label for="focus-input" class="block text-sm font-semibold text-slate-900 mb-1.5">分析侧重点（focus）</label>
+          <input
+            id="focus-input"
+            type="text"
+            value="综合痛点与竞品对比"
+            placeholder="例如：续航虚标、佩戴舒适度与售后差评对比"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+          />
+        </div>
+
+        <div class="flex items-center gap-2.5 pt-1">
+          <button
+            id="start-btn"
+            type="button"
+            class="flex-1 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 disabled:cursor-not-allowed text-white text-sm font-medium py-2.5 px-4 rounded-lg transition shadow-sm"
+          >
+            开始分析
+          </button>
+          <button
+            id="stop-btn"
+            type="button"
+            disabled
+            class="bg-rose-50 hover:bg-rose-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed text-rose-600 border border-rose-200 disabled:border-slate-200 text-sm font-medium py-2.5 px-4 rounded-lg transition"
+          >
+            停止分析
+          </button>
+        </div>
+      </section>
+
+      <!-- 3. 子 Agent 实时进度卡片列表 -->
+      <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-sm font-semibold text-slate-900">子 Agent 实时进度</h2>
+          <span id="plan-summary" class="text-xs text-slate-400">待启动</span>
+        </div>
+
+        <!-- 全局阶段状态条（汇总中 / 完成 / 手动停止 / 异常） -->
+        <div id="status-banner" class="hidden mb-3 rounded-lg px-3 py-2 text-xs font-medium"></div>
+
+        <!-- 各 SKU 进度卡片 -->
+        <div id="agent-cards" class="space-y-2.5">
+          <div class="text-xs text-slate-400 text-center py-6 border border-dashed border-slate-200 rounded-lg">
+            选择竞品或点击上方快捷场景后，此处将实时展示各并行子 Agent 执行进度
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 右侧洞察报告区（65%） -->
+    <section class="w-full lg:w-[65%] space-y-4">
+      <!-- 顶部 ECharts 痛点占比对比图（有首个成功子 Agent 时显示，随后续结果增量刷新） -->
+      <section id="chart-section" class="hidden bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <h2 class="text-sm font-semibold text-slate-900">竞品痛点提及率对比</h2>
+          <span id="chart-meta" class="text-xs text-slate-400">按 SKU 精确计数</span>
+        </div>
+        <div id="chart-container" class="w-full h-80"></div>
+        <p class="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-500 flex items-center gap-1.5">
+          <span class="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+          点击任意柱状图即可溯源数据库真实原始评论（100% <code class="px-1 py-0.5 rounded bg-slate-100 text-blue-700">review_id</code> 校验）
+        </p>
+      </section>
+
+      <!-- Markdown 对比洞察报告卡片 -->
+      <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 min-h-[560px]">
+        <div class="flex items-center justify-between pb-3 mb-4 border-b border-slate-100">
+          <h2 class="text-sm font-semibold text-slate-900">竞品痛点洞察报告</h2>
+          <span id="report-meta" class="text-xs text-slate-400">尚未生成</span>
+        </div>
+
+        <div id="report-placeholder" class="py-20 text-center text-slate-400 space-y-2">
+          <p class="text-sm font-medium text-slate-500">等待分析任务输出报告</p>
+          <p class="text-xs">并行子 Agent 全部完成后，系统将自动汇总生成精简高密度 Markdown 竞品对比报告</p>
+        </div>
+
+        <article id="report-content" class="markdown-body hidden"></article>
+      </section>
+    </section>
+  </main>
+
+  <!-- 右侧滑出原评溯源抽屉（支持点击遮罩、关闭按钮或 Esc 键关闭） -->
+  <div id="evidence-drawer-root" class="fixed inset-0 z-40 hidden" aria-hidden="true">
+    <div id="evidence-drawer-overlay" class="absolute inset-0 bg-slate-900/40 backdrop-blur-[1px]"></div>
+    <aside
+      id="evidence-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawer-title"
+      class="absolute right-0 top-0 h-full w-full max-w-xl bg-white shadow-2xl border-l border-slate-200 flex flex-col"
+    >
+      <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 bg-slate-50/70">
+        <div class="min-w-0">
+          <h3 id="drawer-title" class="text-sm font-bold text-slate-900 leading-snug">原评溯源</h3>
+          <p id="drawer-subtitle" class="text-xs text-slate-500 mt-1 leading-relaxed"></p>
+        </div>
+        <button
+          id="drawer-close-btn"
+          type="button"
+          aria-label="关闭溯源抽屉"
+          class="shrink-0 w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center text-base transition"
+        >
+          ✕
+        </button>
+      </div>
+      <div id="drawer-body" class="flex-1 overflow-y-auto p-5 space-y-3 bg-slate-50/40"></div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

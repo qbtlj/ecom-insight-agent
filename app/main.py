@@ -1,12 +1,17 @@
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
+from app.api import analyze_router, reviews_router
 from app.core.config import settings
 from app.db.session import check_db_connection, dispose_engine
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,6 +39,15 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(analyze_router)
+app.include_router(reviews_router)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def index_page() -> FileResponse:
+    """返回单页前端入口页面。"""
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/health", tags=["health"])

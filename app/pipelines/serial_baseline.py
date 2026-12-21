@@ -12,7 +12,7 @@ import logging
 import random
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -378,6 +378,38 @@ async def load_competitor_reviews(
     return payloads
 
 
+def _extract_usage_tokens(usage: Any) -> tuple[int, int, int]:
+    """从 OpenAI 响应或流式尾帧提取 (prompt, completion, total) Token 数。"""
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+    total_tokens = (
+        int(getattr(usage, "total_tokens", 0) or 0)
+        if usage
+        else prompt_tokens + completion_tokens
+    )
+    if total_tokens == 0 and (prompt_tokens or completion_tokens):
+        total_tokens = prompt_tokens + completion_tokens
+    return prompt_tokens, completion_tokens, total_tokens
+
+
+async def _sleep_for_rate_limit(exc: RateLimitError, rl_retries: int, max_retries: int) -> None:
+    """按 Retry-After 或指数退避等待上游 429 限流恢复。"""
+    headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+    retry_after_hdr = headers.get("retry-after") or headers.get("Retry-After")
+    try:
+        base_wait = float(retry_after_hdr) if retry_after_hdr else 0.0
+    except (TypeError, ValueError):
+        base_wait = 0.0
+    wait_seconds = max(base_wait, min(15.0 * rl_retries, 60.0)) + random.uniform(0.5, 3.0)
+    logger.warning(
+        "触发上游 429 限流（第 %d/%d 次退避重试），等待 %.1fs 后继续...",
+        rl_retries,
+        max_retries,
+        wait_seconds,
+    )
+    await asyncio.sleep(wait_seconds)
+
+
 async def _call_chat_completion(
     client: AsyncOpenAI,
     *,
@@ -415,35 +447,70 @@ async def _call_chat_completion(
             rl_retries += 1
             if rl_retries > max_rate_limit_retries:
                 raise
-            headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
-            retry_after_hdr = headers.get("retry-after") or headers.get("Retry-After")
-            try:
-                base_wait = float(retry_after_hdr) if retry_after_hdr else 0.0
-            except (TypeError, ValueError):
-                base_wait = 0.0
-            wait_seconds = max(base_wait, min(15.0 * rl_retries, 60.0)) + random.uniform(
-                0.5, 3.0
-            )
-            logger.warning(
-                "触发上游 429 限流（第 %d/%d 次退避重试），等待 %.1fs 后继续...",
-                rl_retries,
-                max_rate_limit_retries,
-                wait_seconds,
-            )
-            await asyncio.sleep(wait_seconds)
+            await _sleep_for_rate_limit(exc, rl_retries, max_rate_limit_retries)
 
     content = (response.choices[0].message.content or "").strip()
-    usage = response.usage
-    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
-    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
-    total_tokens = (
-        int(getattr(usage, "total_tokens", 0) or 0)
-        if usage
-        else prompt_tokens + completion_tokens
-    )
-    if total_tokens == 0 and (prompt_tokens or completion_tokens):
-        total_tokens = prompt_tokens + completion_tokens
-    return content, prompt_tokens, completion_tokens, total_tokens
+    pt, ct, tt = _extract_usage_tokens(response.usage)
+    return content, pt, ct, tt
+
+
+async def _call_chat_completion_stream(
+    client: AsyncOpenAI,
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    on_delta: Callable[[str], None] | None = None,
+) -> tuple[str, int, int, int]:
+    """流式调用 Chat Completions，逐块回调非空文本增量，断连取消时立即关闭底层流。"""
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    rl_retries = 0
+    max_rate_limit_retries = 6
+    while True:
+        try:
+            stream = await client.chat.completions.create(**kwargs)
+            break
+        except BadRequestError as exc:
+            # 若上游不支持 stream_options，移除该参数后平滑降级
+            if "stream_options" in kwargs:
+                logger.warning("Model %s rejected stream_options (%s); retrying without it.", model, exc)
+                kwargs.pop("stream_options", None)
+                continue
+            raise
+        except RateLimitError as exc:
+            rl_retries += 1
+            if rl_retries > max_rate_limit_retries:
+                raise
+            await _sleep_for_rate_limit(exc, rl_retries, max_rate_limit_retries)
+
+    parts: list[str] = []
+    usage: Any = None
+    try:
+        async for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+            choices = getattr(chunk, "choices", None) or []
+            delta = getattr(choices[0].delta, "content", None) or "" if choices else ""
+            if delta:
+                parts.append(delta)
+                if on_delta is not None:
+                    on_delta(delta)
+    finally:
+        # 无论正常结束还是客户端断连触发 CancelledError，立即关闭流防止空烧 Token
+        close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+
+    pt, ct, tt = _extract_usage_tokens(usage)
+    return "".join(parts), pt, ct, tt
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -611,9 +678,11 @@ async def _synthesize_report(
     insights: Sequence[CompetitorInsight],
     temperature: float,
     tracer: _LangfuseTracer,
+    focus: str | None = None,
+    on_delta: Callable[[str], None] | None = None,
 ) -> tuple[str, StepMetrics]:
     step_name = "synthesize_report"
-    messages = build_synthesis_report_messages(insights)
+    messages = build_synthesis_report_messages(insights, focus=focus)
     trace_input = {
         "competitor_count": len(insights),
         "skus": [item.sku for item in insights],
@@ -632,13 +701,23 @@ async def _synthesize_report(
             "prompt_version": PROMPT_VERSION,
         },
     ) as gen:
-        raw_md, pt, ct, tt = await _call_chat_completion(
-            client,
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            expect_json=False,
-        )
+        # 仅当调用方传入增量回调时开启流式吐字，非流式脚本走原路径完全不受影响
+        if on_delta is not None:
+            raw_md, pt, ct, tt = await _call_chat_completion_stream(
+                client,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                on_delta=on_delta,
+            )
+        else:
+            raw_md, pt, ct, tt = await _call_chat_completion(
+                client,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                expect_json=False,
+            )
         report_md = _THINK_TAG_RE.sub("", raw_md).strip()
         fence_match = _CODE_FENCE_RE.match(report_md)
         if fence_match:

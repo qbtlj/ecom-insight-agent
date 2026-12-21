@@ -1,0 +1,724 @@
+/**
+ * 电商评论痛点挖掘前端控制逻辑（SSE 实时事件流 + 子 Agent 进度卡片 + Markdown 报告渲染）
+ */
+
+// 全局前端状态（缓存 agentResults 与 reportMarkdown，供后续图表与溯源弹窗直接复用）
+const state = {
+  presets: [],
+  availableSkus: [],
+  skuMetaMap: {},
+  agents: {},         // sku -> { sku, status, reviewCount, mode, elapsedSec, painCount, error }
+  agentOrder: [],     // 保持 plan 下发的 SKU 展示顺序
+  agentResults: {},   // sku -> 成功返回的 CompetitorInsight 结构化对象
+  reportMarkdown: "",
+  reportRafId: null,  // requestAnimationFrame 节流句柄，避免高频 chunk 重复重绘
+  chartInstance: null,
+  drawerRequestSeq: 0, // 防止快速连续点击柱子时旧请求覆盖新结果
+  abortController: null,
+  isRunning: false,
+};
+window.__APP_STATE__ = state;
+
+// 痛点维度中文友好映射（未知维度原样展示）
+const DIMENSION_LABELS = {
+  battery: "续航/电池",
+  comfort: "佩戴舒适度",
+  connectivity: "蓝牙连接",
+  after_sales: "售后服务",
+  logistics_packaging: "物流包装",
+  call_quality: "通话收音",
+  build_quality: "做工质感",
+  anc_noise: "降噪/底噪",
+};
+
+const CHART_COLORS = ["#2563eb", "#0ea5e9", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899"];
+
+// 常用 DOM 节点引用
+const dom = {
+  presets: document.getElementById("presets-container"),
+  skuOptions: document.getElementById("sku-options"),
+  focusInput: document.getElementById("focus-input"),
+  startBtn: document.getElementById("start-btn"),
+  stopBtn: document.getElementById("stop-btn"),
+  planSummary: document.getElementById("plan-summary"),
+  statusBanner: document.getElementById("status-banner"),
+  agentCards: document.getElementById("agent-cards"),
+  chartSection: document.getElementById("chart-section"),
+  chartContainer: document.getElementById("chart-container"),
+  chartMeta: document.getElementById("chart-meta"),
+  reportMeta: document.getElementById("report-meta"),
+  reportPlaceholder: document.getElementById("report-placeholder"),
+  reportContent: document.getElementById("report-content"),
+  drawerRoot: document.getElementById("evidence-drawer-root"),
+  drawerOverlay: document.getElementById("evidence-drawer-overlay"),
+  drawerCloseBtn: document.getElementById("drawer-close-btn"),
+  drawerTitle: document.getElementById("drawer-title"),
+  drawerSubtitle: document.getElementById("drawer-subtitle"),
+  drawerBody: document.getElementById("drawer-body"),
+};
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// ============================================================================
+// 1. 初始化加载预设与可用 SKU
+// ============================================================================
+
+async function loadPresets() {
+  try {
+    const resp = await fetch("/api/presets");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+
+    state.presets = data.presets || [];
+    state.availableSkus = data.available_skus || [];
+    state.skuMetaMap = Object.fromEntries(state.availableSkus.map((item) => [item.sku, item]));
+
+    renderPresets();
+    renderSkuOptions();
+  } catch (err) {
+    dom.presets.innerHTML = `<div class="text-xs text-rose-600">加载预设失败：${escapeHtml(err.message)}</div>`;
+    dom.skuOptions.innerHTML = `<div class="text-xs text-rose-600">加载 SKU 列表失败</div>`;
+  }
+}
+
+function renderPresets() {
+  dom.presets.innerHTML = state.presets
+    .map(
+      (p) => `
+      <button
+        type="button"
+        data-preset-id="${escapeHtml(p.id)}"
+        class="preset-btn w-full text-left p-3 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/40 disabled:opacity-50 disabled:cursor-not-allowed transition group"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-slate-900 group-hover:text-blue-700">${escapeHtml(p.title)}</span>
+          <span class="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">${p.skus.length} 款</span>
+        </div>
+        <p class="text-xs text-slate-500 mt-1 leading-relaxed">${escapeHtml(p.description)}</p>
+      </button>`
+    )
+    .join("");
+
+  // 绑定快捷预设点击：自动勾选 SKU、填入 focus 并立即启动分析
+  dom.presets.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = state.presets.find((item) => item.id === btn.dataset.presetId);
+      if (preset && !state.isRunning) applyPresetAndRun(preset);
+    });
+  });
+}
+
+function renderSkuOptions() {
+  dom.skuOptions.innerHTML = state.availableSkus
+    .map(
+      (item) => `
+      <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer text-xs">
+        <span class="flex items-center gap-2 min-w-0">
+          <input type="checkbox" name="sku" value="${escapeHtml(item.sku)}" checked class="rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
+          <span class="font-semibold text-slate-800">${escapeHtml(item.sku)}</span>
+          <span class="text-slate-500 truncate">${escapeHtml(item.name)}</span>
+        </span>
+        <span class="text-[11px] text-slate-400 shrink-0">${escapeHtml(item.platform)} · $${Number(item.price).toFixed(2)}</span>
+      </label>`
+    )
+    .join("");
+}
+
+function getSelectedSkus() {
+  return Array.from(dom.skuOptions.querySelectorAll('input[name="sku"]:checked')).map((el) => el.value);
+}
+
+function applyPresetAndRun(preset) {
+  const targetSet = new Set(preset.skus);
+  dom.skuOptions.querySelectorAll('input[name="sku"]').forEach((checkbox) => {
+    checkbox.checked = targetSet.has(checkbox.value);
+  });
+  dom.focusInput.value = preset.focus;
+  startAnalysis();
+}
+
+// ============================================================================
+// 2. 核心 SSE 流式请求与带缓冲区拆包解析
+// ============================================================================
+
+async function startAnalysis() {
+  const skus = getSelectedSkus();
+  if (skus.length === 0) {
+    setStatusBanner("请至少勾选 1 个竞品 SKU。", "error");
+    return;
+  }
+  const focus = dom.focusInput.value.trim() || "综合痛点与竞品对比";
+
+  resetRunState(skus);
+  setRunningUI(true);
+  setStatusBanner("正在建立 SSE 流式连接并加载评论数据...", "info");
+
+  state.abortController = new AbortController();
+  try {
+    const response = await fetch("/api/analyze/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ skus, focus }),
+      signal: state.abortController.signal,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`请求失败（HTTP ${response.status}）`);
+    }
+    await parseSseStream(response.body, handleSseEvent);
+  } catch (err) {
+    if (err.name === "AbortError") {
+      // 用户主动点击「停止分析」触发 AbortController，同时后端感知断连止损
+      cancelPendingReportRender();
+      markUnfinishedAgentsStopped();
+      setStatusBanner("已手动停止分析（后端连接已断开止损）", "warning");
+      dom.planSummary.textContent = "已停止";
+      dom.reportMeta.textContent = "已手动停止";
+    } else {
+      setStatusBanner(`分析流异常中断：${err.message}`, "error");
+    }
+  } finally {
+    state.abortController = null;
+    setRunningUI(false);
+  }
+}
+
+function stopAnalysis() {
+  if (state.abortController) {
+    state.abortController.abort();
+  }
+}
+
+/**
+ * 读取 ReadableStream 并按 SSE 协议（\n\n / \r\n\r\n）拆帧，安全处理跨 chunk 拆包。
+ */
+async function parseSseStream(readableStream, onEvent) {
+  const reader = readableStream.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      // 统一将 \r\n 归一化为 \n，同时兼容 \r\n\r\n 与 \n\n 帧边界
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || ""; // 末尾可能是不完整的半帧，留给下个 chunk 拼接
+
+      for (const frame of frames) {
+        dispatchRawFrame(frame, onEvent);
+      }
+    }
+    // 冲刷解码器残留字节与缓冲区尾帧
+    buffer += decoder.decode().replace(/\r\n/g, "\n");
+    if (buffer.trim()) dispatchRawFrame(buffer, onEvent);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function dispatchRawFrame(frame, onEvent) {
+  let eventName = "message";
+  const dataLines = [];
+
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+  if (dataLines.length === 0) return;
+
+  try {
+    onEvent(eventName, JSON.parse(dataLines.join("\n")));
+  } catch (err) {
+    console.error("SSE JSON 解析失败:", frame, err);
+  }
+}
+
+// ============================================================================
+// 3. 多阶段 SSE 事件分发与 UI 渲染
+// ============================================================================
+
+function handleSseEvent(eventName, data) {
+  switch (eventName) {
+    case "plan":
+      // 初始化全部选中 SKU 的排队卡片
+      state.agentOrder = data.skus || [];
+      state.agents = {};
+      for (const sku of state.agentOrder) {
+        state.agents[sku] = { sku, status: "queued" };
+      }
+      dom.planSummary.textContent = `共 ${data.total_skus} 个竞品`;
+      setStatusBanner(`任务已规划：并发分析 ${data.total_skus} 个竞品（侧重：${data.focus}）`, "info");
+      renderAgentCards();
+      break;
+
+    case "agent_start":
+      state.agents[data.sku] = {
+        ...(state.agents[data.sku] || { sku: data.sku }),
+        status: "running",
+        reviewCount: data.review_count,
+        mode: data.mode,
+      };
+      renderAgentCards();
+      break;
+
+    case "agent_done": {
+      const painCount = data.result?.top_pain_points?.length ?? 0;
+      if (data.status === "ok" && data.result) {
+        state.agentResults[data.sku] = data.result;
+      }
+      state.agents[data.sku] = {
+        ...(state.agents[data.sku] || { sku: data.sku }),
+        status: data.status === "ok" ? "ok" : "failed",
+        elapsedSec: data.elapsed_sec,
+        painCount,
+        error: data.error,
+      };
+      renderAgentCards();
+      // 首个及后续子 Agent 成功完成时，增量刷新痛点对比柱状图
+      if (data.status === "ok" && data.result) {
+        renderPainPointChart();
+      }
+      break;
+    }
+
+    case "synthesis_start":
+      state.reportMarkdown = "";
+      setStatusBanner(
+        `正在汇总生成对比报告…（已完成 ${data.completed_skus} 个，失败降级 ${data.failed_skus} 个）`,
+        "info"
+      );
+      setReportGeneratingHint();
+      break;
+
+    case "report_chunk":
+      // 逐块追加增量文本，并通过 requestAnimationFrame 合并高频重绘实现打字机效果
+      if (data.delta) {
+        state.reportMarkdown += data.delta;
+        setReportGeneratingHint();
+        scheduleReportRender();
+      }
+      break;
+
+    case "report_done":
+      // 用后端最终清洗后的完整 Markdown 做兜底渲染，并移除生成中提示
+      cancelPendingReportRender();
+      state.reportMarkdown = data.report_markdown || "";
+      renderReport(state.reportMarkdown, data.elapsed_sec);
+      break;
+
+    case "done":
+      setStatusBanner(`全部分析已完成，端到端总耗时 ${Number(data.total_elapsed_sec).toFixed(2)}s`, "success");
+      dom.planSummary.textContent = `总耗时 ${Number(data.total_elapsed_sec).toFixed(2)}s`;
+      break;
+
+    case "error":
+      setStatusBanner(`服务端异常：${data.error || "未知错误"}`, "error");
+      break;
+
+    default:
+      break;
+  }
+}
+
+function resetRunState(skus) {
+  cancelPendingReportRender();
+  closeEvidenceDrawer();
+  clearPainPointChart();
+  state.agents = {};
+  state.agentOrder = [...skus];
+  state.agentResults = {};
+  state.reportMarkdown = "";
+
+  dom.planSummary.textContent = "初始化中...";
+  dom.reportMeta.textContent = "分析进行中...";
+  dom.reportPlaceholder.classList.remove("hidden");
+  dom.reportContent.classList.add("hidden");
+  dom.reportContent.innerHTML = "";
+
+  for (const sku of skus) {
+    state.agents[sku] = { sku, status: "queued" };
+  }
+  renderAgentCards();
+}
+
+function markUnfinishedAgentsStopped() {
+  for (const sku of state.agentOrder) {
+    const item = state.agents[sku];
+    if (item && (item.status === "queued" || item.status === "running")) {
+      item.status = "stopped";
+    }
+  }
+  renderAgentCards();
+}
+
+function setRunningUI(running) {
+  state.isRunning = running;
+  dom.startBtn.disabled = running;
+  dom.stopBtn.disabled = !running;
+  dom.focusInput.disabled = running;
+  dom.skuOptions.querySelectorAll('input[name="sku"]').forEach((el) => {
+    el.disabled = running;
+  });
+  dom.presets.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.disabled = running;
+  });
+}
+
+function setStatusBanner(message, level) {
+  const styles = {
+    info: "bg-blue-50 text-blue-700 border border-blue-200",
+    success: "bg-emerald-50 text-emerald-700 border border-emerald-200",
+    warning: "bg-amber-50 text-amber-800 border border-amber-200",
+    error: "bg-rose-50 text-rose-700 border border-rose-200",
+  };
+  dom.statusBanner.className = `mb-3 rounded-lg px-3 py-2 text-xs font-medium ${styles[level] || styles.info}`;
+  dom.statusBanner.textContent = message;
+}
+
+function renderAgentCards() {
+  if (state.agentOrder.length === 0) return;
+
+  dom.agentCards.innerHTML = state.agentOrder
+    .map((sku) => {
+      const item = state.agents[sku] || { sku, status: "queued" };
+      const meta = state.skuMetaMap[sku];
+      const title = meta ? `${sku} · ${meta.name}` : sku;
+      return buildAgentCardHtml(title, item);
+    })
+    .join("");
+}
+
+function buildAgentCardHtml(title, item) {
+  const modeTag = item.mode
+    ? `<span class="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono">${escapeHtml(item.mode)}</span>`
+    : "";
+  const countTag = item.reviewCount != null
+    ? `<span class="text-[11px] text-slate-500">${item.reviewCount} 条评论</span>`
+    : "";
+
+  let badgeHtml = `<span class="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">排队中</span>`;
+  let borderClass = "border-slate-200 bg-white";
+  let detailHtml = "";
+
+  if (item.status === "running") {
+    borderClass = "border-blue-300 bg-blue-50/30";
+    badgeHtml = `
+      <span class="inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 font-medium">
+        <span class="w-2.5 h-2.5 rounded-full border-2 border-blue-600 border-t-transparent animate-spin"></span>
+        分析中
+      </span>`;
+  } else if (item.status === "ok") {
+    borderClass = "border-emerald-200 bg-emerald-50/25";
+    badgeHtml = `<span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-medium">已完成</span>`;
+    detailHtml = `<div class="text-xs text-slate-600 mt-1.5">耗时 <strong>${Number(item.elapsedSec).toFixed(2)}s</strong> · 提取痛点 <strong>${item.painCount}</strong> 类</div>`;
+  } else if (item.status === "stopped") {
+    borderClass = "border-amber-200 bg-amber-50/40";
+    badgeHtml = `<span class="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">已停止</span>`;
+  } else if (item.status === "failed") {
+    borderClass = "border-rose-300 bg-rose-50/60";
+    badgeHtml = `<span class="text-[11px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">失败降级</span>`;
+    detailHtml = `<div class="text-xs text-rose-700 mt-1.5 break-all">耗时 ${Number(item.elapsedSec ?? 0).toFixed(2)}s · ${escapeHtml(item.error || "执行异常")}</div>`;
+  }
+
+  return `
+    <div class="rounded-lg border ${borderClass} p-3 transition">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-semibold text-slate-900 truncate">${escapeHtml(title)}</span>
+        ${badgeHtml}
+      </div>
+      ${(countTag || modeTag) ? `<div class="flex items-center gap-2 mt-1.5">${countTag}${modeTag}</div>` : ""}
+      ${detailHtml}
+    </div>`;
+}
+
+function setReportGeneratingHint() {
+  dom.reportMeta.innerHTML =
+    '<span class="inline-flex items-center gap-1.5 text-blue-600 font-medium">' +
+    '<span class="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>正在实时生成中...</span>';
+}
+
+function scheduleReportRender() {
+  if (state.reportRafId !== null) return;
+  state.reportRafId = requestAnimationFrame(() => {
+    state.reportRafId = null;
+    renderReportMarkdown(state.reportMarkdown);
+  });
+}
+
+function cancelPendingReportRender() {
+  if (state.reportRafId !== null) {
+    cancelAnimationFrame(state.reportRafId);
+    state.reportRafId = null;
+  }
+}
+
+function renderReportMarkdown(markdown) {
+  dom.reportPlaceholder.classList.add("hidden");
+  dom.reportContent.classList.remove("hidden");
+
+  if (window.marked && typeof window.marked.parse === "function") {
+    dom.reportContent.innerHTML = window.marked.parse(markdown, { gfm: true, breaks: true });
+  } else {
+    // 若 CDN 加载失败，优雅降级为纯文本展示
+    dom.reportContent.textContent = markdown;
+  }
+}
+
+function renderReport(markdown, elapsedSec) {
+  dom.reportMeta.textContent = `汇总耗时 ${Number(elapsedSec ?? 0).toFixed(2)}s`;
+  renderReportMarkdown(markdown);
+}
+
+// ============================================================================
+// 4. ECharts 痛点占比对比柱状图（增量渲染 + 点击柱子溯源）
+// ============================================================================
+
+function getAspectLabel(aspect) {
+  return DIMENSION_LABELS[aspect] || aspect;
+}
+
+function clearPainPointChart() {
+  dom.chartSection.classList.add("hidden");
+  if (state.chartInstance) {
+    state.chartInstance.clear();
+  }
+}
+
+function getCompletedSkusInOrder() {
+  const ordered = state.agentOrder.filter((sku) => Boolean(state.agentResults[sku]));
+  for (const sku of Object.keys(state.agentResults)) {
+    if (!ordered.includes(sku)) ordered.push(sku);
+  }
+  return ordered;
+}
+
+function extractPainMetric(insight, painPoint) {
+  // 对齐 CompetitorInsight / PainPointItem：优先取 Python 护栏精确值，缺失时平滑兜底
+  const reviewIds = Array.isArray(painPoint.evidence_review_ids) ? painPoint.evidence_review_ids : [];
+  const count = painPoint.exact_mention_count ?? reviewIds.length ?? painPoint.mention_estimate ?? 0;
+  let ratioPct = 0;
+  if (painPoint.mention_ratio != null) {
+    ratioPct = Number((Number(painPoint.mention_ratio) * 100).toFixed(1));
+  } else if (insight.total_reviews > 0) {
+    ratioPct = Number(((count / insight.total_reviews) * 100).toFixed(1));
+  }
+  return { value: ratioPct, count, review_ids: reviewIds };
+}
+
+function renderPainPointChart() {
+  const skus = getCompletedSkusInOrder();
+  if (skus.length === 0 || !window.echarts) return;
+
+  // 1. 合并所有已完成竞品出现的痛点维度，按跨竞品提及率总和降序排列
+  const aspectTotals = {};
+  const skuPainMap = {};
+  for (const sku of skus) {
+    const insight = state.agentResults[sku];
+    skuPainMap[sku] = {};
+    for (const pp of insight.top_pain_points || []) {
+      const aspect = pp.dimension;
+      const metric = extractPainMetric(insight, pp);
+      skuPainMap[sku][aspect] = { ...metric, summary: pp.summary || "" };
+      aspectTotals[aspect] = (aspectTotals[aspect] || 0) + metric.value;
+    }
+  }
+  const aspects = Object.keys(aspectTotals).sort((a, b) => aspectTotals[b] - aspectTotals[a]);
+  if (aspects.length === 0) return;
+
+  // 2. 先解除容器隐藏再初始化/刷新图表，避免隐藏态宽度为 0
+  dom.chartSection.classList.remove("hidden");
+  dom.chartMeta.textContent = `已更新 ${skus.length} 个竞品 · ${aspects.length} 个痛点维度`;
+  if (!state.chartInstance) {
+    state.chartInstance = window.echarts.init(dom.chartContainer);
+    state.chartInstance.on("click", (params) => {
+      if (params?.data && params.data.count > 0) {
+        openEvidenceDrawer(params.data);
+      }
+    });
+  }
+
+  // 3. 构造单系列（单竞品）或分组系列（多竞品）柱状图配置，每个柱子携带溯源元数据
+  const series = skus.map((sku, idx) => {
+    const insight = state.agentResults[sku];
+    const seriesName = insight.product_name ? `${sku} (${insight.product_name})` : sku;
+    return {
+      name: seriesName,
+      type: "bar",
+      barMaxWidth: skus.length === 1 ? 42 : 24,
+      itemStyle: { borderRadius: [4, 4, 0, 0], color: CHART_COLORS[idx % CHART_COLORS.length] },
+      cursor: "pointer",
+      data: aspects.map((aspect) => {
+        const hit = skuPainMap[sku][aspect];
+        return {
+          value: hit ? hit.value : 0,
+          sku,
+          aspect,
+          count: hit ? hit.count : 0,
+          summary: hit ? hit.summary : "",
+          review_ids: hit ? hit.review_ids : [],
+        };
+      }),
+    };
+  });
+
+  state.chartInstance.setOption(
+    {
+      tooltip: {
+        trigger: "item",
+        formatter: (params) => {
+          const d = params.data || {};
+          const label = getAspectLabel(d.aspect || params.name);
+          const hint = d.count > 0
+            ? '<div style="margin-top:4px;color:#2563eb;font-size:11px;">点击柱子查看原始评论</div>'
+            : '<div style="margin-top:4px;color:#94a3b8;font-size:11px;">该维度未命中差评</div>';
+          return (
+            `<div style="font-weight:600;margin-bottom:2px;">${escapeHtml(params.seriesName)}</div>` +
+            `<div>痛点维度：${escapeHtml(label)}</div>` +
+            `<div>提及率：<strong>${Number(d.value ?? 0).toFixed(1)}%</strong>（命中 <strong>${d.count ?? 0}</strong> 条原评）</div>` +
+            hint
+          );
+        },
+      },
+      legend: { show: skus.length > 1, top: 0, textStyle: { fontSize: 12, color: "#475569" } },
+      grid: { left: 46, right: 16, top: skus.length > 1 ? 38 : 18, bottom: 44 },
+      xAxis: {
+        type: "category",
+        data: aspects.map(getAspectLabel),
+        axisLabel: { color: "#475569", fontSize: 12, interval: 0, rotate: aspects.length > 6 ? 20 : 0 },
+        axisLine: { lineStyle: { color: "#cbd5e1" } },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: "#64748b", fontSize: 11, formatter: "{value}%" },
+        splitLine: { lineStyle: { color: "#f1f5f9" } },
+      },
+      series,
+    },
+    true
+  );
+  state.chartInstance.resize();
+}
+
+// ============================================================================
+// 5. 右侧滑出原评溯源抽屉（对接 POST /api/reviews/by-ids）
+// ============================================================================
+
+async function openEvidenceDrawer(barData) {
+  const { sku, aspect, count, summary, review_ids: rawIds = [] } = barData;
+  const aspectLabel = getAspectLabel(aspect);
+  const meta = state.skuMetaMap[sku];
+  const skuDisplay = meta ? `${sku} · ${meta.name}` : sku;
+
+  // 打开抽屉并展示加载态
+  dom.drawerTitle.textContent = `${sku} · ${aspectLabel} · 共 ${rawIds.length || count} 条溯源原评`;
+  dom.drawerSubtitle.textContent = summary ? `${skuDisplay}｜${summary}` : skuDisplay;
+  dom.drawerRoot.classList.remove("hidden");
+  dom.drawerRoot.setAttribute("aria-hidden", "false");
+
+  if (!rawIds.length) {
+    dom.drawerBody.innerHTML = `<div class="text-xs text-slate-500 text-center py-10">该痛点暂无可回溯的 review_id 证据。</div>`;
+    return;
+  }
+
+  // 后端单次上限 100 条，超限时截断并明确提示
+  const queryIds = rawIds.slice(0, 100);
+  const reqSeq = ++state.drawerRequestSeq;
+  dom.drawerBody.innerHTML = `
+    <div class="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
+      <span class="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin"></span>
+      正在从数据库批量检索 ${queryIds.length} 条原始评论...
+    </div>`;
+
+  try {
+    const resp = await fetch("/api/reviews/by-ids", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ review_ids: queryIds }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const payload = await resp.json();
+    if (reqSeq !== state.drawerRequestSeq) return; // 已切换查看其他柱子，丢弃旧响应
+
+    renderEvidenceCards(payload, rawIds.length > 100 ? rawIds.length : 0);
+  } catch (err) {
+    if (reqSeq !== state.drawerRequestSeq) return;
+    dom.drawerBody.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">加载原始评论失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderEvidenceCards(payload, truncatedTotal) {
+  const parts = [];
+  if (truncatedTotal > 0) {
+    parts.push(`<div class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-700">该痛点共关联 ${truncatedTotal} 条原评，当前展示前 100 条。</div>`);
+  }
+  if (Array.isArray(payload.missing_ids) && payload.missing_ids.length > 0) {
+    parts.push(
+      `<div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">` +
+        `注意：以下 ${payload.missing_ids.length} 条编号未在数据库中找到：<code>${escapeHtml(payload.missing_ids.join(", "))}</code>` +
+      `</div>`
+    );
+  }
+
+  const items = payload.items || [];
+  if (items.length === 0) {
+    parts.push(`<div class="text-xs text-slate-500 text-center py-8">未查到匹配的原始评论记录。</div>`);
+  } else {
+    for (const rev of items) {
+      parts.push(buildEvidenceCardHtml(rev));
+    }
+  }
+  dom.drawerBody.innerHTML = parts.join("");
+}
+
+function buildEvidenceCardHtml(rev) {
+  const ratingColor = rev.rating <= 2
+    ? "bg-rose-100 text-rose-700"
+    : rev.rating === 3
+      ? "bg-amber-100 text-amber-800"
+      : "bg-emerald-100 text-emerald-700";
+
+  return `
+    <article class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-mono text-xs font-semibold">${escapeHtml(rev.review_id)}</span>
+          <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${ratingColor}">★ ${rev.rating}/5</span>
+          <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[11px] uppercase">${escapeHtml(rev.language)}</span>
+        </div>
+        <span class="text-[11px] text-slate-400">${escapeHtml(rev.review_date)} · 有用 ${rev.helpful_votes}</span>
+      </div>
+      <div class="text-[11px] text-slate-500">${escapeHtml(rev.product_name)} (${escapeHtml(rev.sku)}) · ${escapeHtml(rev.platform)}</div>
+      ${rev.title ? `<h4 class="text-xs font-semibold text-slate-900">${escapeHtml(rev.title)}</h4>` : ""}
+      <p class="text-xs text-slate-700 leading-relaxed whitespace-pre-line">${escapeHtml(rev.content)}</p>
+    </article>`;
+}
+
+function closeEvidenceDrawer() {
+  if (!dom.drawerRoot) return;
+  dom.drawerRoot.classList.add("hidden");
+  dom.drawerRoot.setAttribute("aria-hidden", "true");
+}
+
+// 绑定操作按钮、图表自适应与抽屉关闭事件
+dom.startBtn.addEventListener("click", startAnalysis);
+dom.stopBtn.addEventListener("click", stopAnalysis);
+dom.drawerCloseBtn.addEventListener("click", closeEvidenceDrawer);
+dom.drawerOverlay.addEventListener("click", closeEvidenceDrawer);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeEvidenceDrawer();
+});
+window.addEventListener("resize", () => {
+  if (state.chartInstance) state.chartInstance.resize();
+});
+document.addEventListener("DOMContentLoaded", loadPresets);
