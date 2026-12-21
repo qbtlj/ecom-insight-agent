@@ -68,7 +68,7 @@ class Review(Base):
     aspect_hint: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,
-        comment="仅用于评测/校验，Agent 分析时不直接读取",
+        comment="仅用于评测/校验，Agent 分析时不直接读取， 是维度词，比如battery，comfort这些",
     )
     helpful_votes: Mapped[int] = mapped_column(
         Integer,

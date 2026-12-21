@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import Iterator, Sequence
@@ -17,7 +19,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from langfuse import Langfuse, propagate_attributes
-from openai import AsyncOpenAI, BadRequestError
+from openai import AsyncOpenAI, BadRequestError, RateLimitError
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -392,19 +394,43 @@ async def _call_chat_completion(
     if expect_json:
         kwargs["response_format"] = {"type": "json_object"}
 
-    try:
-        response = await client.chat.completions.create(**kwargs)
-    except BadRequestError as exc:
-        if expect_json:
-            logger.warning(
-                "Model %s rejected response_format=json_object (%s); retrying without it.",
-                model,
-                exc,
-            )
-            kwargs.pop("response_format", None)
+    # 遇到上游 429 RPM/TPM 限流时做退避重试，避免并发 Map 批次被短窗口打挂
+    rl_retries = 0
+    max_rate_limit_retries = 6
+    while True:
+        try:
             response = await client.chat.completions.create(**kwargs)
-        else:
+            break
+        except BadRequestError as exc:
+            if expect_json and "response_format" in kwargs:
+                logger.warning(
+                    "Model %s rejected response_format=json_object (%s); retrying without it.",
+                    model,
+                    exc,
+                )
+                kwargs.pop("response_format", None)
+                continue
             raise
+        except RateLimitError as exc:
+            rl_retries += 1
+            if rl_retries > max_rate_limit_retries:
+                raise
+            headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+            retry_after_hdr = headers.get("retry-after") or headers.get("Retry-After")
+            try:
+                base_wait = float(retry_after_hdr) if retry_after_hdr else 0.0
+            except (TypeError, ValueError):
+                base_wait = 0.0
+            wait_seconds = max(base_wait, min(15.0 * rl_retries, 60.0)) + random.uniform(
+                0.5, 3.0
+            )
+            logger.warning(
+                "触发上游 429 限流（第 %d/%d 次退避重试），等待 %.1fs 后继续...",
+                rl_retries,
+                max_rate_limit_retries,
+                wait_seconds,
+            )
+            await asyncio.sleep(wait_seconds)
 
     content = (response.choices[0].message.content or "").strip()
     usage = response.usage

@@ -290,12 +290,12 @@ def _is_short_noise_praise(rev: ReviewRecord) -> bool:
     is_zh = lang.startswith("zh") or len(_CJK_RE.findall(content)) > len(_EN_WORD_RE.findall(content))
     if is_zh:
         return (
-            len(_NON_WORD_RE.sub("", content)) <= DEFAULT_ZH_NOISE_MAX_CHARS  # ？
-            and len(_NON_WORD_RE.sub("", combined)) <= DEFAULT_ZH_COMBINED_MAX_CHARS  # ？
+            len(_NON_WORD_RE.sub("", content)) <= DEFAULT_ZH_NOISE_MAX_CHARS
+            and len(_NON_WORD_RE.sub("", combined)) <= DEFAULT_ZH_COMBINED_MAX_CHARS 
         )
     return (
-        len(_EN_WORD_RE.findall(content)) <= DEFAULT_EN_NOISE_MAX_WORDS # ？
-        and len(_EN_WORD_RE.findall(combined)) <= DEFAULT_EN_COMBINED_MAX_WORDS # ？
+        len(_EN_WORD_RE.findall(content)) <= DEFAULT_EN_NOISE_MAX_WORDS 
+        and len(_EN_WORD_RE.findall(combined)) <= DEFAULT_EN_COMBINED_MAX_WORDS 
     )
 
 
@@ -572,6 +572,22 @@ def _merge_batch_results(
     merged.sort(
         key=lambda x: (-x["raw_mention_count"], -_SEVERITY_RANK[x["severity"]], x["dimension"])
     )
+
+
+    """
+    merged = []
+    final_serverity = "" 
+    for br in batch_results:
+        pps = br.pain_points
+        for pp in pps:
+            dim = pp.dimension
+            if not serverity:
+                final_serverity = pp.serverity
+            else:
+                final_serverity = pp.serverity if _SEVERITY_RANK[pp.serverity] > _SEVERITY_RANK[final_serverity] else final_serverity
+                
+        
+    """
     return merged, _dedup_preserve_order(all_strengths), _dedup_preserve_order(all_summaries)
 
 
@@ -863,7 +879,7 @@ async def _run_map_reduce_pass(ctx: _RunContext) -> tuple[CompetitorInsight, Map
         "raw_mention_count": 6,                # 此时去重为 6 条，尚未剔除假 ID
     }]
     """
-    # ？？？ strengths，batch_summaries  后续有我了，在这里输入例子注释。关于这两样的。
+    # batch_summaries值例子：["本批评论对降噪效...", "本批评论口碑分化明显，降噪和音质获得好评，但...", ...]
     merged, strengths, batch_summaries = _merge_batch_results(batch_results)
     polish: ReducePolishOutput | None = None
     if ctx.enable_llm_reduce and (merged or strengths or batch_summaries):
@@ -1018,7 +1034,7 @@ async def analyze_competitor_map_reduce(
         filter_noise_reviews(payload.reviews) if enable_noise_filter else (list(payload.reviews), [])
     )
 
-    # 步骤 2：自适应路由（> 阈值走 Map-Reduce；无有效评论直接兜底返回）  # ？
+    # 步骤 2：自适应路由（> 阈值走 Map-Reduce；无有效评论直接兜底返回）  
     ctx = _RunContext(
         payload=payload,
         kept_reviews=kept_reviews,
