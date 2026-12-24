@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.graphs.competitor_graph import (
     DEFAULT_ANALYSIS_FOCUS,
@@ -22,6 +22,12 @@ from app.pipelines.serial_baseline import (
     DEFAULT_TEMPERATURE,
     _create_llm_client,
     _LangfuseTracer,
+)
+from app.services.redis_guard import (
+    build_analyze_cache_key,
+    check_rate_limit,
+    get_cached_analysis,
+    set_cached_analysis,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,6 +50,8 @@ class AnalyzeStreamRequest(BaseModel):
 
     skus: list[str] = Field(..., min_length=1, description="待分析的 SKU 列表（必填且非空）")
     focus: str = Field(default=DEFAULT_ANALYSIS_FOCUS, description="本次分析侧重点")
+    self_sku: str | None = Field(default=None, description="可选本品 SKU（用于多竞品攻防视角报告）")
+    use_cache: bool = Field(default=True, description="是否启用 Redis 分析结果缓存")
 
     @field_validator("skus")
     @classmethod
@@ -53,6 +61,20 @@ class AnalyzeStreamRequest(BaseModel):
         if not cleaned:
             raise ValueError("skus 至少包含一个非空 SKU")
         return cleaned
+
+    @field_validator("self_sku")
+    @classmethod
+    def _clean_self_sku(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _check_self_sku_in_skus(self) -> AnalyzeStreamRequest:
+        if self.self_sku is not None and self.self_sku not in self.skus:
+            raise ValueError("self_sku 必须包含在 skus 列表中")
+        return self
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
@@ -69,7 +91,7 @@ async def open_stream_graph(body: AnalyzeStreamRequest):
     try:
         with tracer.start_trace(
             "sse_analyze_stream",
-            input_data={"skus": body.skus, "focus": body.focus},
+            input_data={"skus": body.skus, "focus": body.focus, "self_sku": body.self_sku},
             metadata={"model": model, "temperature": DEFAULT_TEMPERATURE},
             tags=["sse", "parallel", "map-reduce"],
         ):
@@ -88,15 +110,57 @@ async def open_stream_graph(body: AnalyzeStreamRequest):
         tracer.flush_and_shutdown()
 
 
+async def _replay_cached_stream(cached: dict[str, Any], body: AnalyzeStreamRequest):
+    """命中 Redis 缓存时直接按标准 SSE 协议秒回放核心事件（0 次 LLM 调用）。"""
+    t0 = time.perf_counter()
+    # 优先回放缓存里的 plan（保留 dimensions 中文维度映射表），缺失时兜底当前请求字段
+    cached_plan = cached.get("plan")
+    if isinstance(cached_plan, dict) and cached_plan:
+        plan_payload = dict(cached_plan)
+        plan_payload.setdefault("skus", body.skus)
+        plan_payload.setdefault("total_skus", len(body.skus))
+        plan_payload.setdefault("focus", body.focus)
+        plan_payload.setdefault("dimensions", {})
+    else:
+        plan_payload = {
+            "skus": body.skus,
+            "total_skus": len(body.skus),
+            "focus": body.focus,
+            "dimensions": {},
+        }
+    yield format_sse("plan", plan_payload)
+    for agent_done in cached.get("agent_dones", []):
+        yield format_sse("agent_done", agent_done)
+    if cached.get("report_done"):
+        yield format_sse("report_done", cached["report_done"])
+    elapsed = round(time.perf_counter() - t0, 3)
+    yield format_sse("done", {"total_elapsed_sec": elapsed, "cached": True})
+
+
 @router.post("/analyze/stream")
 async def analyze_stream(request: Request, body: AnalyzeStreamRequest) -> StreamingResponse:
-    """流式执行多竞品并行分析，按阶段推送 SSE 事件并在断连时立即止损。"""
+    """流式执行多竞品并行分析：前置 IP 限流、缓存秒回放、断连止损与防缓存污染。"""
+    # 1. 进入 SSE 流之前先做 IP 限流，超限直接返回 HTTP 429
+    await check_rate_limit(request)
+
+    # 2. 归一化 Key 查询缓存，命中则直接回放无需调用 LangGraph/LLM
+    cache_key = build_analyze_cache_key(body.skus, body.focus, self_sku=body.self_sku)
+    if body.use_cache:
+        cached = await get_cached_analysis(cache_key)
+        if cached is not None:
+            logger.info("命中 Redis 分析缓存，秒回放 SSE: skus=%s", body.skus)
+            return StreamingResponse(
+                _replay_cached_stream(cached, body),
+                media_type="text/event-stream",
+                headers=SSE_HEADERS,
+            )
 
     async def event_generator():
         t0 = time.perf_counter()
         initial_state = {
             "skus": body.skus,
             "focus": body.focus,
+            "self_sku": body.self_sku,
             "competitor_payloads": [],
             "insights": [],
             "step_metrics": [],
@@ -104,28 +168,52 @@ async def analyze_stream(request: Request, body: AnalyzeStreamRequest) -> Stream
             "report_markdown": "",
             "synthesis_metrics": {},
         }
+        plan_data: dict[str, Any] | None = None
+        agent_dones: list[dict[str, Any]] = []
+        report_done_data: dict[str, Any] | None = None
+        has_failed_sku = False
+
         try:
             async with open_stream_graph(body) as graph:
-                # 仅订阅 LangGraph 节点通过 get_stream_writer() 发射的自定义进度事件
+                # 🔺 仅订阅 LangGraph 节点通过 get_stream_writer() 发射的自定义进度事件
                 stream = graph.astream(initial_state, stream_mode="custom")
                 try:
                     async for chunk in stream:
                         # 每次推送前检测客户端是否断开，断开立刻退出避免后台空烧 Token
-                        if await request.is_disconnected(): 
+                        if await request.is_disconnected():
                             logger.warning(
                                 "SSE 客户端已断开连接，立即中止分析任务止损: skus=%s", body.skus
                             )
-                            return  
+                            return
                         event_name = str(chunk.get("event", "message"))
                         event_data = chunk.get("data") or {}
+                        if event_name == "plan":
+                            plan_data = event_data
+                        elif event_name == "agent_done":
+                            if event_data.get("status") != "ok":
+                                has_failed_sku = True
+                            agent_dones.append(event_data)
+                        elif event_name == "report_done":
+                            report_done_data = event_data
                         yield format_sse(event_name, event_data)
                 finally:
                     # 先关闭图流取消在途协程，再退出外层上下文释放 HTTP 客户端
                     await stream.aclose()
 
+            # 仅当完整结束、未断连且无任何失败 SKU 时写缓存，防止 Partial Success 污染缓存
+            if body.use_cache and not has_failed_sku and plan_data and report_done_data and agent_dones:
+                await set_cached_analysis(
+                    cache_key,
+                    {
+                        "plan": plan_data,
+                        "agent_dones": agent_dones,
+                        "report_done": report_done_data,
+                    },
+                )
+
             # 正常跑完全图后补发 done 终结事件
             elapsed = round(time.perf_counter() - t0, 3)
-            yield format_sse("done", {"total_elapsed_sec": elapsed})
+            yield format_sse("done", {"total_elapsed_sec": elapsed, "cached": False})
         except asyncio.CancelledError:
             logger.warning("SSE 流协程被取消（客户端断连），已立即止损: skus=%s", body.skus)
             raise

@@ -30,18 +30,21 @@ from app.pipelines.map_reduce import (
     BatchAnalyzer,
     InsightReducer,
     analyze_competitor_map_reduce,
+    normalize_dimension,
 )
 from app.pipelines.serial_baseline import (
     DEFAULT_TEMPERATURE,
     TARGET_SKUS,
     _analyze_single_competitor,
+    _call_chat_completion,
     _create_llm_client,
+    _extract_json_object,
     _LangfuseTracer,
     _synthesize_report,
     audit_review_ids,
     load_competitor_reviews,
 )
-from app.prompts.analysis import PROMPT_VERSION
+from app.prompts.analysis import PROMPT_VERSION, build_taxonomy_plan_messages
 from app.schemas.insight import (
     BaselineMetrics,
     CompetitorInsight,
@@ -56,6 +59,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_ANALYSIS_FOCUS = "综合痛点与竞品对比"
 PARALLEL_TRACE_NAME = "parallel_competitor_graph"
+TAXONOMY_PLAN_TIMEOUT_SECONDS = 15.0
+MAX_PLANNED_DIMENSIONS = 10
 
 ReviewsLoader = Callable[[Sequence[str]], Awaitable[list[ProductReviewsPayload]]]
 CompetitorAnalyzer = Callable[
@@ -73,6 +78,8 @@ class CompetitorGraphState(TypedDict):
 
     skus: list[str]
     focus: NotRequired[str]  # 可选分析侧重点，默认 "综合痛点与竞品对比"
+    self_sku: NotRequired[str | None]  # 可选本品 SKU，用于多竞品攻防视角报告
+    dimensions: NotRequired[dict[str, str]]  # 前置 plan 阶段动态规划的标准痛点维度表（key -> 中文名）
     competitor_payloads: list[dict[str, Any]]  # 存放待扇出的列表，WorkerState对象列表
     insights: Annotated[list[dict[str, Any]], operator.add]  # 用 Annotated + operator.add 声明 Reducer, 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
     step_metrics: Annotated[list[dict[str, Any]], operator.add]
@@ -87,6 +94,7 @@ class WorkerState(TypedDict):
     sku: str
     product: dict[str, Any]  # 该竞品的商品元信息字典，固定包含以下 6 个键：sku、product_name、brand、category、platform、price
     reviews: list[dict[str, Any]]
+    dimensions: NotRequired[dict[str, str]]  # 所有并发子 Agent 共享的标准痛点维度表
 
 
 class _BoundTracer:
@@ -205,6 +213,52 @@ def _to_metrics_dict(item: dict[str, Any] | StepMetrics) -> dict[str, Any]:
     return StepMetrics.model_validate(item).model_dump(mode="json")
 
 
+async def _plan_dimensions(
+    payloads: Sequence[ProductReviewsPayload],
+    client: AsyncOpenAI | None,
+    model: str | None,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> dict[str, str]:
+    """🔺 前置轻量规划标准痛点维度表（最多 10 个，超时 15s，任何异常 Fail-Open 返回空字典）。"""
+    if not payloads or client is None or not model:
+        return {}
+    messages = build_taxonomy_plan_messages(payloads)
+    try:
+        raw_text, *_ = await asyncio.wait_for(
+            _call_chat_completion(
+                client,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                expect_json=True,
+            ),
+            timeout=TAXONOMY_PLAN_TIMEOUT_SECONDS,
+        )
+        parsed = _extract_json_object(raw_text)
+        raw_dims = parsed.get("dimensions")
+        if not isinstance(raw_dims, dict) or not raw_dims:
+            return {}
+        # 清洗并归一化维度 key，确保与下游 Map-Reduce 命名一致，最多保留 10 个维度
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_label in raw_dims.items():
+            key = normalize_dimension(str(raw_key))
+            label = str(raw_label).strip()
+            if key and key != "other" and label and key not in cleaned:
+                cleaned[key] = label
+                if len(cleaned) >= MAX_PLANNED_DIMENSIONS:
+                    break
+        return cleaned
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "前置痛点维度规划失败，已降级为空维度表（Fail-Open）: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return {}
+
+
 def build_competitor_graph(
     *,
     client: AsyncOpenAI | None = None,
@@ -226,6 +280,7 @@ def build_competitor_graph(
     reducer: InsightReducer | None = None,
     allow_retry_on_empty_evidence: bool = True,
     stream_report: bool = False,
+    agent_timeout_sec: float | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """构建并编译用于并行竞品分析的 LangGraph StateGraph。
 
@@ -258,6 +313,12 @@ def build_competitor_graph(
     if max_concurrency < 1:
         raise ValueError(f"max_concurrency 必须 >= 1，当前为 {max_concurrency}")
 
+    effective_timeout = (
+        settings.AGENT_TIMEOUT_SECONDS if agent_timeout_sec is None else agent_timeout_sec
+    )
+    if effective_timeout <= 0:
+        raise ValueError(f"agent_timeout_sec 必须 > 0，当前为 {effective_timeout}")
+
     base_tracer = (
         tracer
         if tracer is not None
@@ -285,6 +346,30 @@ def build_competitor_graph(
                 raise RuntimeError("缺少必要的 LLM 配置: LLM_MODEL。")
             llm_model = env_model
         return llm_client, llm_model
+
+    async def _maybe_plan_dimensions(
+        payloads: Sequence[ProductReviewsPayload],
+    ) -> dict[str, str]:
+        """仅在真实 LLM 模式（未注入 mock analyzer/batch_analyzer）下执行 1 次维度规划。"""
+        if not payloads or analyzer is not None or batch_analyzer is not None:
+            return {}
+        plan_client, plan_model = llm_client, llm_model
+        if plan_client is None or not plan_model:
+            try:
+                plan_client, plan_model = _get_llm()
+            except Exception as exc:
+                logger.warning("初始化维度规划 LLM 失败，已降级跳过: %s: %s", type(exc).__name__, exc)
+                return {}
+        with bound_tracer.start_observation(
+            "plan_dimensions",
+            as_type="generation",
+            input_data={"skus": [p.sku for p in payloads]},
+            model=plan_model,
+            model_parameters={"temperature": temperature},
+        ) as plan_gen:
+            dims = await _plan_dimensions(payloads, plan_client, plan_model, temperature)
+            plan_gen.update(output={"dimensions": dims, "count": len(dims)})
+            return dims
 
     async def load_reviews_node(
         state: CompetitorGraphState,
@@ -317,20 +402,25 @@ def build_competitor_graph(
             len(worker_payloads),
             duration,
         )
-        # 发射任务规划事件，告知前端即将并发分析的 SKU 清单与侧重点
+        # 前置规划统一标准痛点维度表，注入每个并行分支并随 plan 事件推送前端
+        dimensions = await _maybe_plan_dimensions(payloads)
+        for wp in worker_payloads:
+            wp["dimensions"] = dimensions
         _emit_stream_event(
             "plan",
             {
                 "skus": [wp["sku"] for wp in worker_payloads],
                 "total_skus": len(worker_payloads),
                 "focus": focus,
+                "dimensions": dimensions,
             },
         )
-        return {"competitor_payloads": worker_payloads}
+        return {"competitor_payloads": worker_payloads, "dimensions": dimensions}
 
     async def _run_single_sku(state: WorkerState) -> tuple[dict[str, Any], dict[str, Any]]:
         """执行单个 SKU 的实际分析逻辑（Map-Reduce / 自定义 Mock / 默认直通）。"""
         sku = state["sku"]
+        dimensions = state.get("dimensions") or None
         if use_map_reduce:
             payload = worker_state_to_payload(state)
             needs_llm_for_sku = (
@@ -372,6 +462,7 @@ def build_competitor_graph(
                 batch_analyzer=batch_analyzer,
                 direct_analyzer=_wrapped_direct if analyzer is not None else None,
                 reducer=reducer,
+                dimensions=dimensions,
                 allow_retry_on_empty_evidence=allow_retry_on_empty_evidence,
             )
             return (
@@ -420,6 +511,7 @@ def build_competitor_graph(
             payload=payload,
             temperature=temperature,
             tracer=bound_tracer,  # type: ignore[arg-type]
+            dimensions=dimensions,
         )
         logger.info(
             "[parallel] Finished %s in %.2fs (tokens=%d: in=%d, out=%d).",
@@ -430,6 +522,26 @@ def build_competitor_graph(
             metric_obj.completion_tokens,
         )
         return insight_obj.model_dump(mode="json"), metric_obj.model_dump(mode="json")
+
+    def _handle_agent_failure(sku: str, t_agent: float, error_msg: str) -> dict[str, Any]:
+        """单路子 Agent 超时或异常时统一降级，不影响其他竞品与最终汇总（Partial Success）。"""
+        elapsed_sec = round(time.perf_counter() - t_agent, 3)
+        logger.warning("[parallel] %s 分析失败并降级跳过 (%.2fs): %s", sku, elapsed_sec, error_msg)
+        _emit_stream_event(
+            "agent_done",
+            {
+                "sku": sku,
+                "status": "failed",
+                "elapsed_sec": elapsed_sec,
+                "result": None,
+                "error": error_msg,
+            },
+        )
+        return {
+            "insights": [],
+            "step_metrics": [],
+            "failed_skus": [{"sku": sku, "error": error_msg}],
+        }
 
     async def analyze_competitor_node(
         state: WorkerState,  # LangGraph 自动把每个 Send 携带的 WorkerState 传入
@@ -450,29 +562,18 @@ def build_competitor_graph(
                 {"sku": sku, "review_count": review_count, "mode": mode},
             )
             try:
-                insight_dict, metric_dict = await _run_single_sku(state)
+                # 对单路子 Agent 施加硬超时，防止单点慢请求拖死整条并发链路
+                insight_dict, metric_dict = await asyncio.wait_for(
+                    _run_single_sku(state),
+                    timeout=effective_timeout,
+                )
             except asyncio.CancelledError:
                 # 客户端断连取消时必须向上透传，立刻停止该子 Agent
                 raise
+            except TimeoutError:
+                return _handle_agent_failure(sku, t_agent, "timeout")
             except Exception as exc:
-                # 单路子 Agent 异常时降级为 failed，不拖垮其余竞品（Partial Success）
-                elapsed_sec = round(time.perf_counter() - t_agent, 3)
-                logger.warning("[parallel] %s 分析失败并降级跳过 (%.2fs): %s", sku, elapsed_sec, exc)
-                _emit_stream_event(
-                    "agent_done",
-                    {
-                        "sku": sku,
-                        "status": "failed",
-                        "elapsed_sec": elapsed_sec,
-                        "result": None,
-                        "error": str(exc),
-                    },
-                )
-                return {
-                    "insights": [],
-                    "step_metrics": [],
-                    "failed_skus": [{"sku": sku, "error": str(exc)}],
-                }
+                return _handle_agent_failure(sku, t_agent, str(exc))
 
             elapsed_sec = round(time.perf_counter() - t_agent, 3)
             _emit_stream_event(
@@ -497,6 +598,8 @@ def build_competitor_graph(
         raw_insights = state.get("insights", [])
         failed_list = state.get("failed_skus", [])
         focus = str(state.get("focus") or DEFAULT_ANALYSIS_FOCUS)
+        raw_self_sku = state.get("self_sku")
+        self_sku = str(raw_self_sku).strip() if raw_self_sku and str(raw_self_sku).strip() else None
         sorted_insights = [
             CompetitorInsight.model_validate(item)
             for item in sorted(raw_insights, key=lambda x: str(x["sku"]))
@@ -510,7 +613,7 @@ def build_competitor_graph(
         t_synth = time.perf_counter()
 
         if not sorted_insights:
-            report_md = "# TWS 降噪耳机竞品痛点洞察报告\n\n本次所有竞品分析均失败，未能生成对比报告。"
+            report_md = "# 电商竞品痛点洞察报告\n\n本次所有竞品分析均失败，未能生成对比报告。"
             metric_dict = StepMetrics(step="synthesize_report", duration_seconds=0.0).model_dump(
                 mode="json"
             )
@@ -561,6 +664,7 @@ def build_competitor_graph(
                 temperature=temperature,
                 tracer=bound_tracer,  # type: ignore[arg-type]
                 focus=focus,
+                self_sku=self_sku,
                 on_delta=delta_cb,
             )
             metric_dict = metric_obj.model_dump(mode="json")

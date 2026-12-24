@@ -8,5 +8,7 @@ httpx
 langfuse
 openai>=1.0
 langgraph>=1.0
+redis>=5.0
+beautifulsoup4
 pytest
 pytest-asyncio

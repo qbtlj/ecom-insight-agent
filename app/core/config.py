@@ -26,8 +26,12 @@ class Settings(BaseSettings):
     )
     DB_ECHO: bool = False
 
-    # Redis 配置
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # Redis 与防护限流/缓存/超时配置（默认使用 DB 1 隔离其他项目）
+    REDIS_URL: str = "redis://localhost:6379/1"
+    RATE_LIMIT_MAX_REQUESTS: int = 5
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    ANALYZE_CACHE_TTL_SECONDS: int = 21600
+    AGENT_TIMEOUT_SECONDS: float = 150.0
 
     # LLM 配置
     LLM_API_KEY: str = ""

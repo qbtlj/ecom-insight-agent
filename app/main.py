@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import analyze_router, reviews_router
 from app.core.config import settings
 from app.db.session import check_db_connection, dispose_engine
+from app.services.redis_guard import close_redis_client
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -30,8 +31,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        await close_redis_client()
         await dispose_engine()
-        logger.info("Database engine disposed.")
+        logger.info("Database engine and Redis client disposed.")
 
 
 app = FastAPI(

@@ -545,6 +545,7 @@ def _parse_competitor_insight(
     # 若模型遗漏确定性商品元信息，则用输入值兜底补齐
     data.setdefault("sku", payload.sku)
     data.setdefault("product_name", payload.product_name)
+    data.setdefault("category", payload.category)
     data.setdefault("platform", payload.platform)
     data.setdefault("price", payload.price)
     data.setdefault("total_reviews", len(payload.reviews))
@@ -558,9 +559,11 @@ async def _analyze_single_competitor(
     payload: ProductReviewsPayload,
     temperature: float,
     tracer: _LangfuseTracer,
+    dimensions: dict[str, str] | None = None,
 ) -> tuple[CompetitorInsight, StepMetrics]:
+    """🔺 评论 ≤ 60 条（设置的阈值）， 1 次读完该 SKU 全部评论，输出结构化痛点、优势和 review_id（JSON）"""
     step_name = f"analyze_{payload.sku}"
-    messages = build_single_competitor_messages(payload)
+    messages = build_single_competitor_messages(payload, dimensions=dimensions)
     trace_input = {
         "sku": payload.sku,
         "product_name": payload.product_name,
@@ -679,10 +682,15 @@ async def _synthesize_report(
     temperature: float,
     tracer: _LangfuseTracer,
     focus: str | None = None,
+    self_sku: str | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> tuple[str, StepMetrics]:
+    """
+    🔺 所有子 Agent 归并后调 1 次，逐字流式生成 1,000–1,400 字的中文 Markdown 报告。
+    根据 SKU 数量和是否指定 self_sku，自动分流为「单品深度诊断」「多竞品中立对比」或「本品攻防策略」。
+    """
     step_name = "synthesize_report"
-    messages = build_synthesis_report_messages(insights, focus=focus)
+    messages = build_synthesis_report_messages(insights, focus=focus, self_sku=self_sku)
     trace_input = {
         "competitor_count": len(insights),
         "skus": [item.sku for item in insights],

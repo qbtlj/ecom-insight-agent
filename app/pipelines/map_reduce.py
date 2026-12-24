@@ -650,6 +650,7 @@ def _build_candidate_insight(
     return CompetitorInsight(
         sku=payload.sku,
         product_name=payload.product_name,
+        category=payload.category,
         platform=payload.platform,
         price=payload.price,
         total_reviews=total_reviews,
@@ -679,6 +680,7 @@ class _RunContext:
     batch_analyzer: BatchAnalyzer | None = None
     direct_analyzer: DirectAnalyzer | None = None
     reducer: InsightReducer | None = None
+    dimensions: dict[str, str] | None = None
     t_start: float = field(default_factory=time.perf_counter)
     usage: _TokenUsage = field(default_factory=_TokenUsage)
     warnings: list[str] = field(default_factory=list)
@@ -697,7 +699,9 @@ class _RunContext:
 async def _run_direct_pass(ctx: _RunContext) -> tuple[CompetitorInsight, MapReduceStats]:
     """直通分支：原始评论数 <= 阈值时直接单次分析，不拆分 Map-Reduce。"""
     direct_payload = ctx.payload.model_copy(update={"reviews": ctx.kept_reviews})
-    direct_est = estimate_messages_tokens(build_single_competitor_messages(direct_payload))
+    direct_est = estimate_messages_tokens(
+        build_single_competitor_messages(direct_payload, dimensions=ctx.dimensions)
+    )
 
     if ctx.direct_analyzer is not None:
         raw_ins, raw_met = await ctx.direct_analyzer(direct_payload)
@@ -714,6 +718,7 @@ async def _run_direct_pass(ctx: _RunContext) -> tuple[CompetitorInsight, MapRedu
             payload=direct_payload,
             temperature=ctx.temperature,
             tracer=ctx.tracer,
+            dimensions=ctx.dimensions,
         )
 
     # 无论过滤了多少水评，total_reviews 始终保持原始总评论数
@@ -740,7 +745,10 @@ async def _execute_single_batch(
     messages: list[dict[str, str]],
     semaphore: asyncio.Semaphore,
 ) -> tuple[BatchAnalysisResult, StepMetrics]:
-    """在信号量控制下执行单个 Map 批次（支持自定义 Mock 或默认 LLM）。"""
+    """
+    🔺 Map-Reduce 的 Map 阶段（评论 > 60 条，60是设置的阈值）：
+    每 30 条评论切 1 批并发调 LLM，提取每批出现的所有痛点及全部命中的 review_id（JSON），避免单次请求上下文过长。
+    """
     sku = ctx.payload.sku
     async with semaphore:
         if ctx.batch_analyzer is not None:
@@ -807,7 +815,10 @@ async def _run_reduce_polish(
     batch_summaries: list[str],
     prompt_estimates: list[int],
 ) -> ReducePolishOutput:
-    """Reduce 润色阶段（这步是可选的）：用自定义 reducer 或默认 LLM 整合各批次摘要。"""
+    """
+    🔺 Reduce 润色阶段（这步是可选的）：仅 Map-Reduce 分支触发。在 Python 完成跨批维度合并和 review_id 去重精确计数后，
+    调 1 次 LLM 把各批零散摘要润色成连贯的中文总结（不修改 Python 算好的精确计数和 review_id）
+    """
     reduce_messages = build_reduce_insight_messages(
         ctx.payload, merged, strengths, batch_summaries, ctx.total_reviews
     )
@@ -848,7 +859,7 @@ async def _run_map_reduce_pass(ctx: _RunContext) -> tuple[CompetitorInsight, Map
     batches = chunk_reviews(ctx.kept_reviews, batch_size=ctx.batch_size)
     batch_count = len(batches)
     batch_messages = [
-        build_map_batch_messages(ctx.payload, batch, idx, batch_count)
+        build_map_batch_messages(ctx.payload, batch, idx, batch_count, dimensions=ctx.dimensions)
         for idx, batch in enumerate(batches, start=1)
     ]
     prompt_estimates = [estimate_messages_tokens(msgs) for msgs in batch_messages]
@@ -962,6 +973,7 @@ def _build_empty_result(ctx: _RunContext) -> MapReduceAnalysisResult:
     empty_insight = CompetitorInsight(
         sku=ctx.payload.sku,
         product_name=ctx.payload.product_name,
+        category=ctx.payload.category,
         platform=ctx.payload.platform,
         price=ctx.payload.price,
         total_reviews=ctx.total_reviews,
@@ -1022,6 +1034,7 @@ async def analyze_competitor_map_reduce(
     batch_analyzer: BatchAnalyzer | None = None,
     direct_analyzer: DirectAnalyzer | None = None,
     reducer: InsightReducer | None = None,
+    dimensions: dict[str, str] | None = None,
     allow_retry_on_empty_evidence: bool = True,
 ) -> MapReduceAnalysisResult:
     """单竞品自适应分析执行器（直通模式 / Map-Reduce 分批模式 + 引用硬护栏）。"""
@@ -1029,7 +1042,9 @@ async def analyze_competitor_map_reduce(
     t_start = time.perf_counter()
 
     # 步骤 1：估算出如果不拆批的全量 Prompt Token，并过滤极短且不含维度词的 4–5 星纯水评
-    full_prompt_est = estimate_messages_tokens(build_single_competitor_messages(payload))
+    full_prompt_est = estimate_messages_tokens(
+        build_single_competitor_messages(payload, dimensions=dimensions)
+    )
     kept_reviews, filtered_reviews = (
         filter_noise_reviews(payload.reviews) if enable_noise_filter else (list(payload.reviews), [])
     )
@@ -1046,6 +1061,7 @@ async def analyze_competitor_map_reduce(
         batch_size=batch_size, max_batch_concurrency=max_batch_concurrency,
         all_db_review_ids=all_db_review_ids, tracer=tracer,
         batch_analyzer=batch_analyzer, direct_analyzer=direct_analyzer, reducer=reducer,
+        dimensions=dimensions,
         t_start=t_start,
     )
     if not kept_reviews:

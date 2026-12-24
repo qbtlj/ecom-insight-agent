@@ -75,6 +75,7 @@ class PainPointItem(BaseModel):  # 单条痛点项，是 在LLM 结构化输出�
 class CompetitorInsight(BaseModel):  # 单竞品洞察，是 在LLM 结构化输出用的
     sku: str
     product_name: str
+    category: str | None = None  # 商品品类（可选，用于汇总报告动态生成标题，向后兼容旧数据）
     platform: str
     price: float
     total_reviews: int = Field(..., ge=0)

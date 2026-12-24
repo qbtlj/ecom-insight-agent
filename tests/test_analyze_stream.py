@@ -29,6 +29,26 @@ from app.schemas.insight import (  # noqa: E402
     ReviewRecord,
     StepMetrics,
 )
+from app.services import redis_guard  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_redis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离本地真实 Redis，避免本文件重复运行时被真实限流或缓存干扰。"""
+
+    async def _noop_rate_limit(_request) -> None:
+        return None
+
+    async def _noop_get_cache(_key: str):
+        return None
+
+    async def _noop_set_cache(_key: str, _payload: dict, ttl: int | None = None) -> None:
+        return None
+
+    monkeypatch.setattr(analyze_api, "check_rate_limit", _noop_rate_limit)
+    monkeypatch.setattr(analyze_api, "get_cached_analysis", _noop_get_cache)
+    monkeypatch.setattr(analyze_api, "set_cached_analysis", _noop_set_cache)
+    monkeypatch.setattr(redis_guard, "get_cached_analysis", _noop_get_cache)
 
 
 def _parse_sse_frames(raw_text: str) -> list[tuple[str, dict]]:
@@ -209,6 +229,7 @@ async def test_analyze_stream_full_lifecycle_and_headers(monkeypatch: pytest.Mon
         "skus": ["SKU-A", "SKU-B"],
         "total_skus": 2,
         "focus": "续航与佩戴痛点",
+        "dimensions": {},
     }
     modes = {item["sku"]: item["mode"] for item in by_event["agent_start"]}
     assert modes == {"SKU-A": "map_reduce", "SKU-B": "direct"}
