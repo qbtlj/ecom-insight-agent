@@ -289,9 +289,9 @@ def expand_reviews_to_330(
 def evaluate_against_truth(
     result: MapReduceAnalysisResult,
     payload: ProductReviewsPayload,
-    truth_by_id: dict,  # 离线“标准答案”字典，形如 {"REV-A001": "battery", "REV-A002": "comfort", ...}，值是从原始评论数据的aspect_hint字段取的
+    truth_by_id: dict,
 ) -> dict:
-    """等 Map-Reduce 跑完出结果后，这个函数把模型分析出的痛点和隐藏的真实标签 truth_by_id 拿来逐项比对，同时再独立验算一次最终证据是否 100% 真实可溯源。"""
+    """对照离线 aspect_hint 真值分布验算精确计数，并复核最终证据 100% 可溯源。"""
     total = len(payload.reviews)
     valid_ids = {r.review_id for r in payload.reviews}
     truth_counts = Counter(truth_by_id.values())
@@ -507,7 +507,7 @@ async def run_benchmark() -> None:
             TRACE_NAME,
             input_data={"sku": TARGET_SKU, "total_reviews": len(payload_330.reviews), "batch_size": BATCH_SIZE, "max_batch_concurrency": MAX_BATCH_CONCURRENCY},
             metadata={"model": model, "base_url": safe_base_url, "temperature": DEFAULT_TEMPERATURE, "prompt_version": PROMPT_VERSION},
-            tags=["map-reduce", "guardrail", "day11", "benchmark"],
+            tags=["map-reduce", "guardrail", "benchmark"],
         ) as root_span:
             result = await analyze_competitor_map_reduce(
                 payload_330, client=client, model=model, temperature=DEFAULT_TEMPERATURE,

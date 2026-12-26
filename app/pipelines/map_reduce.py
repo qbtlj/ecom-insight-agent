@@ -544,7 +544,7 @@ def _merge_batch_results(
                     "severity": pp.severity,
                     "evidence_review_ids": [],
                 },
-            )  # bucket 拿到的是 grouped[dim] 对应的那个字典对象
+            )
             if pp.summary.strip():
                 bucket["summaries"].append(pp.summary.strip())
             if _SEVERITY_RANK[pp.severity] > _SEVERITY_RANK[bucket["severity"]]:
@@ -553,12 +553,8 @@ def _merge_batch_results(
 
     merged: list[dict[str, Any]] = []
     for dim, bucket in grouped.items():
-        # 删除空和重复的
         dedup_ids = _dedup_preserve_order(bucket["evidence_review_ids"])
-        """
-        raw_mention_count：某个具体痛点维度（如 "battery"）跨批次合并并去重后的“原始（未过硬护栏）”提及评论数
-        硬护栏是后续的validate_and_sanitize_citations方法，会对原始提及评论数里面的 模型编造的幻觉ID 和 跨SKU错引ID 去除
-        """
+        # raw_mention_count 为跨批次去重后的原始提及数，后续经硬护栏重算精确值
         merged.append(
             {
                 "dimension": dim,
@@ -568,26 +564,10 @@ def _merge_batch_results(
                 "raw_mention_count": len(dedup_ids),
             }
         )
-    # list.sort() 默认升序排, 下面的意思是: 先根据raw_mention_count降序排序，遇到raw_mention_count一样，再根据severity降序排序，还一样，就再根据dimension升序排序
+    # 按提及数降序、严重度降序、维度名升序稳定排序
     merged.sort(
         key=lambda x: (-x["raw_mention_count"], -_SEVERITY_RANK[x["severity"]], x["dimension"])
     )
-
-
-    """
-    merged = []
-    final_serverity = "" 
-    for br in batch_results:
-        pps = br.pain_points
-        for pp in pps:
-            dim = pp.dimension
-            if not serverity:
-                final_serverity = pp.serverity
-            else:
-                final_serverity = pp.serverity if _SEVERITY_RANK[pp.serverity] > _SEVERITY_RANK[final_serverity] else final_serverity
-                
-        
-    """
     return merged, _dedup_preserve_order(all_strengths), _dedup_preserve_order(all_summaries)
 
 
@@ -745,10 +725,7 @@ async def _execute_single_batch(
     messages: list[dict[str, str]],
     semaphore: asyncio.Semaphore,
 ) -> tuple[BatchAnalysisResult, StepMetrics]:
-    """
-    🔺 Map-Reduce 的 Map 阶段（评论 > 60 条，60是设置的阈值）：
-    每 30 条评论切 1 批并发调 LLM，提取每批出现的所有痛点及全部命中的 review_id（JSON），避免单次请求上下文过长。
-    """
+    """在信号量控制下执行单个 Map 批次提取（支持自定义 Mock 或默认 LLM）。"""
     sku = ctx.payload.sku
     async with semaphore:
         if ctx.batch_analyzer is not None:
@@ -815,10 +792,7 @@ async def _run_reduce_polish(
     batch_summaries: list[str],
     prompt_estimates: list[int],
 ) -> ReducePolishOutput:
-    """
-    🔺 Reduce 润色阶段（这步是可选的）：仅 Map-Reduce 分支触发。在 Python 完成跨批维度合并和 review_id 去重精确计数后，
-    调 1 次 LLM 把各批零散摘要润色成连贯的中文总结（不修改 Python 算好的精确计数和 review_id）
-    """
+    """可选 Reduce 润色阶段：在 Python 去重计数后调用 LLM 整合各批次摘要（不改 review_id）。"""
     reduce_messages = build_reduce_insight_messages(
         ctx.payload, merged, strengths, batch_summaries, ctx.total_reviews
     )
@@ -878,19 +852,6 @@ async def _run_map_reduce_pass(ctx: _RunContext) -> tuple[CompetitorInsight, Map
         ctx.usage.add(met_obj)
 
     # Reduce：Python 先完成维度归一化与 review_id 去重，再按需做 LLM 润色
-    """
-    合并逻辑如下：
-    纯 Python 确定性合并--调 normalize_dimension 统一维度名，严重度取最高，调 _dedup_preserve_order 去重合并证据 ID。
-    数据：3 个批次合并成按维度聚合的字典列表 merged：
-    [{
-        "dimension": "battery",                # "续航" / "battery_life" / "battery" 归一化合并
-        "severity": "high",                    # medium vs high 取最高
-        "summaries": ["批1摘要", "批2摘要", "批3摘要"],
-        "evidence_review_ids": ["REV-A001", "REV-A012", "REV-FAKE9", "REV-A045", "REV-B002", "REV-A077"],
-        "raw_mention_count": 6,                # 此时去重为 6 条，尚未剔除假 ID
-    }]
-    """
-    # batch_summaries值例子：["本批评论对降噪效...", "本批评论口碑分化明显，降噪和音质获得好评，但...", ...]
     merged, strengths, batch_summaries = _merge_batch_results(batch_results)
     polish: ReducePolishOutput | None = None
     if ctx.enable_llm_reduce and (merged or strengths or batch_summaries):
@@ -1075,18 +1036,6 @@ async def analyze_competitor_map_reduce(
         )
 
         # 步骤 4：确定性硬护栏（剔除幻觉/跨 SKU 编号，重算精确命中数与占比）
-        """
-        比如：
-        清洗前 evidence_review_ids (6 条): ["REV-A001", "REV-A012", "REV-FAKE9", "REV-A045", "REV-B002", "REV-A077"]
-                ├─ "REV-FAKE9" 不在全库 140 条中 ──► 剔除，记入 hallucinated_ids
-                ├─ "REV-B002"  在全库但属于 SKU-B ──► 剔除，记入 cross_sku_ids
-                └─ 其余 4 条属于 SKU-A            ──► 保留为 clean_ids
-        清洗后该痛点变为:
-        evidence_review_ids = ["REV-A001", "REV-A012", "REV-A045", "REV-A077"]
-        exact_mention_count = 4
-        mention_ratio       = 0.04   # 4 / 100（分母是原始总评论数）
-        同时产出 CitationAudit(total_cited=6, valid_count=4, hallucinated_ids=["REV-FAKE9"], cross_sku_ids=["REV-B002"], pass_rate=0.6667)
-        """
         insight, audit = validate_and_sanitize_citations(
             candidate, ctx.valid_sku_ids, all_db_review_ids, denominator=ctx.total_reviews
         )

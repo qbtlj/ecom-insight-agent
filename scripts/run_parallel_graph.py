@@ -1,7 +1,7 @@
-"""运行 LangGraph Send 4 路并行实测，并与 Day 9 串行基线做对比。
+"""运行 LangGraph Send 4 路并行实测，并与串行基线做对比。
 
-保持与 Day 9 串行基线完全相同的 4 个 SKU（440 条评论）、同模型、同 Prompt、
-同 temperature=0.1，直接复用 `app/graphs/competitor_graph.py` 与 Day 9 审计口径。
+保持与串行基线完全相同的 4 个 SKU（440 条评论）、同模型、同 Prompt、
+同 temperature=0.1，直接复用 `app/graphs/competitor_graph.py` 与同口径审计逻辑。
 
 用法:
     .venv/bin/python scripts/run_parallel_graph.py
@@ -39,7 +39,7 @@ from app.schemas.insight import CompetitorInsight, ReviewIdAudit, StepMetrics  #
 
 TRACE_NAME = "parallel_send_graph"
 MAX_CONCURRENCY = 4
-# 仅放宽单次 HTTP 超时上限（Day 9 汇总段耗时 168.4s 接近 180s），不改变模型/Prompt/temperature
+# 仅放宽单次 HTTP 超时上限（汇总段耗时可能接近 180s），不改变模型/Prompt/temperature
 PARALLEL_HTTP_TIMEOUT_SECONDS = 300.0
 
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
@@ -279,7 +279,7 @@ async def run_parallel_benchmark(
                 "prompt_version": PROMPT_VERSION,
                 "skus": list(skus),
             },
-            tags=["parallel", "langgraph", "send", "day10", "benchmark"],
+            tags=["parallel", "langgraph", "send", "benchmark"],
         ) as root_span:
             graph = build_competitor_graph(
                 client=client,
@@ -629,7 +629,7 @@ def _print_report(
         print(f"[{insight.sku}] {insight.product_name}: {pp_text}")
 
     print("\n" + bar)
-    print("4. review_id 真实性抽检（与 Day 9 同口径，对照 PostgreSQL 真实编号）")
+    print("4. review_id 真实性抽检（与串行基线同口径，对照 PostgreSQL 真实编号）")
     print(sub)
     print(
         f"结构化洞察（去重）: {audit.valid_cited}/{audit.total_cited} 真实存在 "

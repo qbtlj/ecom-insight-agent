@@ -56,10 +56,6 @@ def get_client_ip(request: Request) -> str:
 async def check_rate_limit(request: Request) -> None:
     """按客户端 IP 计数限流：超限抛 429，Redis 不可用时 Fail-Open 直接放行。"""
     max_requests = settings.RATE_LIMIT_MAX_REQUESTS
-    """
-    RATE_LIMIT_WINDOW_SECONDS 是限流统计的时间窗口长度（单位：秒），默认 60。
-    它和 RATE_LIMIT_MAX_REQUESTS（默认 5）配对使用，合起来就是：同一个 IP 在 60 秒内最多允许发起 5 次分析请求。
-    """
     window_sec = settings.RATE_LIMIT_WINDOW_SECONDS
     client_ip = get_client_ip(request)
     key = f"ecom_insight:rl:{client_ip}"

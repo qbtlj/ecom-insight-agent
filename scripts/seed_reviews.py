@@ -2072,7 +2072,7 @@ def generate_dataset(
     seed: int = SEED,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """生成确定性的商品列表与评论列表数据。"""
-    random.seed(seed)  # 按这个随机因子去抽选生成评论，无论多少次生成，这几次随机都是一样的评论集。换一个随机因子，进行生成的话，就是不一样的评论集了
+    random.seed(seed)  # 固定随机种子，确保每次生成完全可复现的仿真评论集
     rng = random.Random(seed)
     deck = ShuffledDeck(rng)
     span_days = (END_DATE - START_DATE).days

@@ -23,11 +23,13 @@ ENV/
 .coverage
 htmlcov/
 
-# Pipeline 生成的输出产物
+# Pipeline 生成的输出产物与原始离线网页
 outputs/
+data/Amazon.de_*.html
 
 # 操作系统与编辑器
 .DS_Store
 .idea/
 .vscode/
+logs/
 *.log

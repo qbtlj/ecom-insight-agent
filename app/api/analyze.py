@@ -33,15 +33,11 @@ from app.services.redis_guard import (
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["analyze"])
 
-"""
-    "X-Accel-Buffering": "no" 这是专门写给 Nginx 看的暗号（X-Accel- 是 Nginx 专属前缀）。
-    Nginx 默认有个习惯：收到后端吐的小块数据不会马上发给浏览器，而是先攒在缓冲区里，
-    攒够一大块或等请求结束再一口气发。加上它，Nginx 就会来一帧立刻透传一帧。
-"""
+# 禁用浏览器与反向代理（如 Nginx）缓冲，确保 SSE 帧实时透传
 SSE_HEADERS = {
-    "Cache-Control": "no-cache",  # 告诉浏览器这是实时动态流，别缓存，防止把流式内容存成静态缓存，导致前端看不到实时更新。
-    "Connection": "keep-alive", 
-    "X-Accel-Buffering": "no", 
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
 }
 
 
@@ -175,7 +171,7 @@ async def analyze_stream(request: Request, body: AnalyzeStreamRequest) -> Stream
 
         try:
             async with open_stream_graph(body) as graph:
-                # 🔺 仅订阅 LangGraph 节点通过 get_stream_writer() 发射的自定义进度事件
+                # 仅订阅 LangGraph 节点通过 get_stream_writer() 发射的自定义进度事件
                 stream = graph.astream(initial_state, stream_mode="custom")
                 try:
                     async for chunk in stream:

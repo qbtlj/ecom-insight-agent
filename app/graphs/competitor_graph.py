@@ -1,6 +1,6 @@
 """基于 LangGraph Send API 的竞品分析并行 Multi-Agent 状态图。
 
-直接复用 Day 9 串行基线的 AsyncOpenAI 客户端配置、Prompt（app/prompts/analysis.py）、
+直接复用串行基线的 AsyncOpenAI 客户端配置、Prompt（app/prompts/analysis.py）、
 Pydantic 模型（app/schemas/insight.py）、数据库投影查询、JSON 解析/重试逻辑与
 Langfuse 追踪器，确保并行版与串行基线在模型、Prompt 和 temperature=0.1 上完全一致。
 """
@@ -80,8 +80,8 @@ class CompetitorGraphState(TypedDict):
     focus: NotRequired[str]  # 可选分析侧重点，默认 "综合痛点与竞品对比"
     self_sku: NotRequired[str | None]  # 可选本品 SKU，用于多竞品攻防视角报告
     dimensions: NotRequired[dict[str, str]]  # 前置 plan 阶段动态规划的标准痛点维度表（key -> 中文名）
-    competitor_payloads: list[dict[str, Any]]  # 存放待扇出的列表，WorkerState对象列表
-    insights: Annotated[list[dict[str, Any]], operator.add]  # 用 Annotated + operator.add 声明 Reducer, 表示这个字段每次更新时不要覆盖，而是把新列表拼接到旧列表后面
+    competitor_payloads: list[dict[str, Any]]  # 待扇出的各竞品 WorkerState 列表
+    insights: Annotated[list[dict[str, Any]], operator.add]  # 使用 operator.add Reducer 自动归并并发分支结果
     step_metrics: Annotated[list[dict[str, Any]], operator.add]
     failed_skus: NotRequired[Annotated[list[dict[str, Any]], operator.add]]  # 记录单路失败 SKU，支持 Partial Success
     report_markdown: str
@@ -193,12 +193,10 @@ def worker_state_to_payload(state: WorkerState) -> ProductReviewsPayload:
     )
 
 
-def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:  # 🔺 扇出
+def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:
     """动态扇出：为每个竞品负载生成一个 Send 任务。"""
     payloads = state.get("competitor_payloads", [])
-    # payloads 有几条，就构造几个指向 "analyze_competitor" 的 Send
-    # Send("analyze_competitor", payload) 送去给analyze_competitor这个目标节点名，WorkState对象
-    return [Send("analyze_competitor", payload) for payload in payloads]  
+    return [Send("analyze_competitor", payload) for payload in payloads]
 
 
 def _to_insight_dict(item: dict[str, Any] | CompetitorInsight) -> dict[str, Any]:
@@ -219,7 +217,7 @@ async def _plan_dimensions(
     model: str | None,
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> dict[str, str]:
-    """🔺 前置轻量规划标准痛点维度表（最多 10 个，超时 15s，任何异常 Fail-Open 返回空字典）。"""
+    """前置轻量规划标准痛点维度表（最多 10 个，超时 15s，任何异常 Fail-Open 返回空字典）。"""
     if not payloads or client is None or not model:
         return {}
     messages = build_taxonomy_plan_messages(payloads)
@@ -299,8 +297,8 @@ def build_competitor_graph(
             默认复用 `load_competitor_reviews`（显式列投影，排除 aspect_hint）。
         analyzer: 可选的异步单竞品分析函数（用于单元测试注入 Mock）。
         synthesizer: 可选的异步报告汇总函数（用于单元测试注入 Mock）。
-        🔺 use_map_reduce: 是否在 `analyze_competitor_node` 中启用自适应 Map-Reduce
-            与 `review_id` 确定性硬护栏（默认 False，完全兼容 Day 10 原有逻辑）。
+        use_map_reduce: 是否在 `analyze_competitor_node` 中启用自适应 Map-Reduce
+            与 `review_id` 确定性硬护栏（默认 False，保持向后兼容）。
         map_reduce_threshold: 触发 Map-Reduce 的评论条数阈值（默认 60）。
         batch_size: Map 阶段每批最大评论条数（默认 30）。
         max_batch_concurrency: 单个 SKU 内 Map 批次的并发上限（默认 4）。
@@ -438,13 +436,7 @@ def build_competitor_graph(
             ) -> tuple[dict[str, Any] | CompetitorInsight, dict[str, Any] | StepMetrics]:
                 assert analyzer is not None
                 return await analyzer(payload_to_worker_state(direct_payload))
-            """
-            use_map_reduce设为True时，走analyze_competitor_map_reduce
-            当 SKU 的原始评论数 > map_reduce_threshold, 才走Map-Reduce 分批模式，否则走直通模式
-            这里的Map-Reduce 分批模式不是指原先的分析竞品节点的Map和归并，
-            而是评论分批，分得n批，大模型n次去分析带有对应批次评论的sku，得到n个BatchAnalysisResult，这是Map阶段。
-            把 Map 产出的 N 份分散局部结果，浓缩成 1 份全局最终结果，这是Reduce阶段。
-            """
+            # 超过阈值时自动走分批并发 Map-Reduce，否则走单次直通并统一过引用硬护栏
             mr_result = await analyze_competitor_map_reduce(
                 payload,
                 client=active_client,
@@ -553,8 +545,7 @@ def build_competitor_graph(
             if (use_map_reduce and review_count > map_reduce_threshold)
             else "direct"
         )
-        # 有N个sku要分析，就会有N个Send，就会有N个analyze_competitor_node要跑，N太大，那并发就会很大
-        # 为了避免并发太大，所以加了 asyncio.Semaphore(max_concurrency)来设置并发上限
+        # 通过 Semaphore 限制并发子 Agent 上限，避免同时打满上游 LLM 限流
         async with semaphore:
             t_agent = time.perf_counter()
             _emit_stream_event(
@@ -692,50 +683,11 @@ def build_competitor_graph(
     builder.add_node("synthesize_report", synthesize_report_node)
 
     builder.add_edge(START, "load_reviews")
-    """
-    🔺 fan_out_competitors 如何用 Send 实现动态扇出与并发？
-    Send(node, arg) 只有两个参数：
-    -node：目标节点名（这里是 "analyze_competitor"）。
-    -arg：只发给这一次调用的私有输入（这里是单个 SKU 的 WorkerState，而不是整份主状态）。
-
-    结合 competitor_graph.py，按  3 个 superstep 走一遍：
-    Step 1（Superstep 1）：load_reviews 准备数据
-    load_reviews_node 查库后，把每个 SKU 转成符合 WorkerState 的字典 {"sku": ..., "product": ..., "reviews": [...]}，写入 state["competitor_payloads"]。N 在这一步才真正确定。
-
-    Step 2（路由阶段）：fan_out_competitors 返回 N 个 Send
-    把 fan_out_competitors 注册为 load_reviews 的条件边：
-        builder.add_conditional_edges(
-            "load_reviews",
-            fan_out_competitors,
-            ["analyze_competitor"],  # 声明可能的目标节点，供 get_graph() 绘图与拓扑校验使用
-        )
-    load_reviews 返回后，LangGraph 调用 fan_out_competitors：
-        def fan_out_competitors(state: CompetitorGraphState) -> list[Send]:
-            payloads = state.get("competitor_payloads", [])
-            return [Send("analyze_competitor", payload) for payload in payloads]
-    运行期有 4 个 SKU，就返回 4 个独立的 Send：
-        [
-            Send("analyze_competitor", {"sku": "SKU-A", "product": {...}, "reviews": [...]}),
-            Send("analyze_competitor", {"sku": "SKU-B", "product": {...}, "reviews": [...]}),
-            Send("analyze_competitor", {"sku": "SKU-C", "product": {...}, "reviews": [...]}),
-            Send("analyze_competitor", {"sku": "SKU-D", "product": {...}, "reviews": [...]}),
-        ]
-
-    Step 3（Superstep 2）：并发执行 N 个 worker 任务 + 隔离输入
-    LangGraph 看到 list[Send] 后，会在同一个 superstep 里为每个 Send 生成一个独立 task，全部指向同一个 analyze_competitor_node 函数：
-        -输入隔离：每个 task 收到的 state 参数直接是对应 Send 的 arg（WorkerState），不是 CompetitorGraphState——所以 SKU-A 的 worker 根本看不到 SKU-B 的评论。
-        -异步并发：因为 analyze_competitor_node 是 async def，在 graph.ainvoke(...) 下调度器会在同一事件循环中同时启动这 N 个协程
-        -并发上限：在 analyze_competitor_node 内部加了 asyncio.Semaphore(max_concurrency)，防止 N 很大时打爆模型接口限流。
-    
-    Step 4（Superstep 2 → 3）：归并
-        -私有输入，写回主状态：每个 worker 返回 {"insights": [insight_dict], "step_metrics": [metric_dict]}，LangGraph 会把这些更新写回主状态 CompetitorGraphState。 
-        -归并： 配了 Annotated[list[dict], operator.add] 后，框架会把 N 个单元素列表合并成长度为 N 的列表。
-        -显式排序：为了不依赖并发分支的完成或归并顺序，synthesize_report_node 在拼 Prompt 前显式按 sku 升序排序（单测里就是 D -> C -> B -> A 倒序完成，但汇总收到 A, B, C, D）。
-    """
+    # 动态扇出至并行子 Agent，全部归并后再进入汇总节点
     builder.add_conditional_edges(
         "load_reviews",
-        fan_out_competitors,  # 🔺 扇出
-        ["analyze_competitor"],  # 声明可能的目标节点
+        fan_out_competitors,
+        ["analyze_competitor"],
     )
     builder.add_edge("analyze_competitor", "synthesize_report")
     builder.add_edge("synthesize_report", END)
@@ -780,7 +732,7 @@ async def run_competitor_graph(
                 "prompt_version": PROMPT_VERSION,
                 "skus": list(skus),
             },
-            tags=["parallel", "langgraph", "send", "day10"],
+            tags=["parallel", "langgraph", "send"],
         ) as root_span:
             graph = build_competitor_graph(
                 client=client,

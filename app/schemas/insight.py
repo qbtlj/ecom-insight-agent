@@ -50,18 +50,20 @@ class PainPointItem(BaseModel):  # 单条痛点项，是 在LLM 结构化输出�
         description="支撑该痛点的原始 review_id 列表",
     )
 
-    @field_validator("severity", mode="before")  # mode="before" 表示在 Pydantic 做类型/字面量校验之前介入原始输入（即 json.loads 刚解出的 Python 值）；默认 mode="after" 则是在类型校验通过之后执行。
+    @field_validator("severity", mode="before")
     @classmethod
     def _normalize_severity(cls, value: object) -> object:
+        # 校验前统一小写去空白，非字符串原样交由 Pydantic 校验报错
         if isinstance(value, str):
             return value.strip().lower()
-        return value  # 若不是 str，原样返回交给 Pydantic 报错，不静默强转。
+        return value
 
     @field_validator("evidence_review_ids", mode="before")
     @classmethod
     def _clean_evidence_ids(cls, value: object) -> object:
         if not isinstance(value, list):
             return value
+        # 去空白并保序去重；此处保留原始 ID 交由下游硬护栏/审计模块校验真伪
         seen: set[str] = set()
         cleaned: list[str] = []
         for item in value:
@@ -69,17 +71,19 @@ class PainPointItem(BaseModel):  # 单条痛点项，是 在LLM 结构化输出�
             if rid and rid not in seen:
                 seen.add(rid)
                 cleaned.append(rid)
-        return cleaned  # 是 list 时去空白、过滤空串，并用 seen + cleaned 做保序去重（不用 list(set(...))）。这里不做真伪校验，非法 ID 会原样保留给后续 audit_review_ids 统计。
+        return cleaned
 
 
-class CompetitorInsight(BaseModel):  # 单竞品洞察，是 在LLM 结构化输出用的
+class CompetitorInsight(BaseModel):
+    """单个竞品的结构化分析洞察模型。"""
+
     sku: str
     product_name: str
     category: str | None = None  # 商品品类（可选，用于汇总报告动态生成标题，向后兼容旧数据）
     platform: str
     price: float
     total_reviews: int = Field(..., ge=0)
-    sentiment_summary: str = Field(..., description="整体口碑与情感概览（中文）")  # 后 3 个字段（sentiment_summary、top_pain_points、top_strengths）由模型生成
+    sentiment_summary: str = Field(..., description="整体口碑与情感概览（中文）")
     top_pain_points: list[PainPointItem] = Field(default_factory=list)
     top_strengths: list[str] = Field(default_factory=list)
 
@@ -128,50 +132,14 @@ class StepMetrics(BaseModel):  # 单步耗时与 token
     citation_audit: CitationAudit | None = None
     map_reduce_stats: MapReduceStats | None = None
 
-"""
-举例（假设只有 SKU-A、SKU-B 两个商品）
-假设数据库里有 REV-A001（属 A）、REV-B001 / REV-B002（属 B）。模型输出如下：
-SKU-A 洞察引用了：["REV-A001", "REV-A999", "REV-B001"]（REV-A999 不存在，REV-B001 存在但属于 B）
-SKU-B 洞察引用了：["REV-B001", "REV-B002"]
-最终 Markdown 报告引用了：REV-A001、REV-B001、REV-Z999
+class SkuAuditDetail(BaseModel):
+    """单个 SKU 的 review_id 真实性审计明细。"""
 
-生成的 ReviewIdAudit 序列化成 JSON 就是：
-{
-  "total_cited": 4,
-  "valid_cited": 3,
-  "invalid_cited": ["REV-A999"],
-  "cross_sku_cited": ["SKU-A->REV-B001"],
-  "validity_rate": 0.75,
-  "per_sku": [
-    {
-      "sku": "SKU-A",
-      "total_cited": 3,
-      "valid_cited": 2,
-      "invalid_cited": ["REV-A999"],
-      "cross_sku_cited": ["REV-B001"],
-      "validity_rate": 0.6667
-    },
-    {
-      "sku": "SKU-B",
-      "total_cited": 2,
-      "valid_cited": 2,
-      "invalid_cited": [],
-      "cross_sku_cited": [],
-      "validity_rate": 1.0
-    }
-  ],
-  "report_total_cited": 3,
-  "report_valid_cited": 2,
-  "report_invalid_cited": ["REV-Z999"],
-  "report_validity_rate": 0.6667
-}
-"""
-class SkuAuditDetail(BaseModel):  # 单个 SKU 的明细项、ReviewIdAudit、SkuAuditDetail这两个类共同表示一次运行的 review_id 真实性审计结果（由 audit_review_ids 生成，挂在 BaselineMetrics.review_id_audit 上，用来检测 LLM 是否编造编号
     sku: str
-    total_cited: int  # 当前sku洞察引用的评论数量
-    valid_cited: int  # 当前sku洞察引用的评论数量，且是数据库存在的，跨sku的也算
-    invalid_cited: list[str] = Field(default_factory=list)  # 数据库没有的评论
-    cross_sku_cited: list[str] = Field(default_factory=list)  # 数据库有，但是是属于其他SKU的评论。
+    total_cited: int
+    valid_cited: int
+    invalid_cited: list[str] = Field(default_factory=list)
+    cross_sku_cited: list[str] = Field(default_factory=list)
     validity_rate: float
 
 

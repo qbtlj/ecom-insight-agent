@@ -199,7 +199,7 @@ async def _write_cached_translations(translated: dict[str, dict[str, str | None]
 async def _batch_translate_via_llm(
     items: list[ReviewSourceItem],
 ) -> dict[str, dict[str, str | None]]:
-    """ 🔺 将未命中缓存的非中文原评打包为 1 次批量 JSON 请求翻译为中文。"""
+    """将未命中缓存的非中文原评打包为 1 次批量 JSON 请求翻译为中文。"""
     payload = [
         {"review_id": it.review_id, "title": it.title or "", "content": it.content}
         for it in items

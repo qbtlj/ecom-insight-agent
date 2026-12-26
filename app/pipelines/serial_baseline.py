@@ -57,12 +57,16 @@ _CODE_FENCE_RE = re.compile(
 _REVIEW_ID_RE = re.compile(r"\bREV-[A-Z]\d+\b")
 
 
-class _NoOpObservation:  # Null Object 模式。Langfuse 关闭、鉴权失败或打开 span 异常时返回它。
+class _NoOpObservation:
+    """Langfuse 未启用或打开 span 异常时的空实现代理。"""
+
     def update(self, **_: Any) -> None:
         return None
 
 
-class _SafeObservation:  # （容错代理）：包住原生 span/generation 对象，把 update(**kwargs) 放进 try/except，失败只打 WARNING。
+class _SafeObservation:
+    """包装原生 span/generation 对象，隔离上报异常避免阻断主流程。"""
+
     def __init__(self, inner: Any) -> None:
         self._inner = inner
 
@@ -151,7 +155,8 @@ class _LangfuseTracer:
                 if metadata
                 else None
             )
-            prop_cm = propagate_attributes(  # propagate_attributes：Langfuse v5 基于 OpenTelemetry，父 span 通过上下文（contextvars）自动关联内部子 span；propagate_attributes 负责把 trace_name、tags 和字符串化后的 metadata（L143–L147 用 str(v) 转换，满足传播属性的字符串约束）附着到整棵 trace。finally 按 LIFO（后进先出） 顺序先退 prop_cm 再退 span_cm。
+            # 将 trace 名称、标签与字符串化 metadata 传播至整条链路（退出时按 LIFO 释放）
+            prop_cm = propagate_attributes(
                 trace_name=name,
                 tags=tags,
                 metadata=prop_meta,
@@ -198,7 +203,7 @@ class _LangfuseTracer:
         self,
         name: str,
         *,
-        as_type: Literal["span", "generation"] = "span",  # 为span时，无额外支持的字段，仅记录起止耗时、input / output、metadata、父子层级。为generation，有额外支持的字段：model、model_parameters（如 temperature）、usage_details（token）、cost_details、prompt、completion_start_time
+        as_type: Literal["span", "generation"] = "span",
         input_data: Any = None,
         model: str | None = None,
         model_parameters: dict[str, Any] | None = None,
@@ -561,7 +566,7 @@ async def _analyze_single_competitor(
     tracer: _LangfuseTracer,
     dimensions: dict[str, str] | None = None,
 ) -> tuple[CompetitorInsight, StepMetrics]:
-    """🔺 评论 ≤ 60 条（设置的阈值）， 1 次读完该 SKU 全部评论，输出结构化痛点、优势和 review_id（JSON）"""
+    """单次直通分析单个 SKU 全部评论，输出结构化痛点、优势和 review_id（JSON）。"""
     step_name = f"analyze_{payload.sku}"
     messages = build_single_competitor_messages(payload, dimensions=dimensions)
     trace_input = {
@@ -685,10 +690,7 @@ async def _synthesize_report(
     self_sku: str | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> tuple[str, StepMetrics]:
-    """
-    🔺 所有子 Agent 归并后调 1 次，逐字流式生成 1,000–1,400 字的中文 Markdown 报告。
-    根据 SKU 数量和是否指定 self_sku，自动分流为「单品深度诊断」「多竞品中立对比」或「本品攻防策略」。
-    """
+    """归并全部子 Agent 洞察后生成高密度中文 Markdown 报告（支持流式吐字与单品/本品分流）。"""
     step_name = "synthesize_report"
     messages = build_synthesis_report_messages(insights, focus=focus, self_sku=self_sku)
     trace_input = {
