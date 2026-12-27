@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -37,6 +38,7 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
+    LLM_DISABLE_THINKING_ON_FAST_TASKS: bool = True
 
     # Langfuse 配置
     LANGFUSE_SECRET_KEY: str = ""
@@ -50,3 +52,24 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+def get_fast_task_extra_body(
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    disable_thinking: bool | None = None,
+) -> dict[str, Any] | None:
+    """高频结构化快任务按需关闭思考模式；仅 DeepSeek 官方接口或 deepseek-flash 生效，避免第三方中转站报 400。"""
+    enabled = (
+        settings.LLM_DISABLE_THINKING_ON_FAST_TASKS
+        if disable_thinking is None
+        else disable_thinking
+    )
+    if not enabled:
+        return None
+    effective_url = (settings.LLM_BASE_URL if base_url is None else base_url).strip().lower()
+    effective_model = (settings.LLM_MODEL if model is None else model).strip().lower()
+    if "api.deepseek.com" in effective_url or effective_model == "deepseek-flash":
+        return {"thinking": {"type": "disabled"}}
+    return None

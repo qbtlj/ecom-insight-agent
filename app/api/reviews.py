@@ -13,6 +13,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_fast_task_extra_body
 from app.db.models import Product, Review
 from app.db.session import get_db
 from app.pipelines.serial_baseline import (
@@ -210,6 +211,7 @@ async def _batch_translate_via_llm(
     ]
     client, model, _ = _create_llm_client()
     try:
+        # 原评抽屉翻译属于高频快任务，按配置关闭思考模式降低延迟
         raw_text, _, _, _ = await asyncio.wait_for(
             _call_chat_completion(
                 client,
@@ -217,6 +219,7 @@ async def _batch_translate_via_llm(
                 messages=messages,
                 temperature=DEFAULT_TEMPERATURE,
                 expect_json=True,
+                extra_body=get_fast_task_extra_body(model=model),
             ),
             timeout=TRANSLATION_TIMEOUT_SECONDS,
         )

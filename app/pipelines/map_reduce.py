@@ -23,6 +23,7 @@ from typing import Any, Literal, TypeVar
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.core.config import get_fast_task_extra_body
 from app.pipelines.serial_baseline import (
     DEFAULT_TEMPERATURE,
     _analyze_single_competitor,
@@ -453,6 +454,8 @@ async def _invoke_json_model(
         model_parameters={"temperature": temperature},
         metadata={**trace_metadata, "prompt_version": PROMPT_VERSION},
     ) as gen:
+        # Map/Reduce 痛点提取与归类属于快任务，按配置透传关闭思考参数
+        fast_extra_body = get_fast_task_extra_body(model=model)
         call_messages = list(messages)
         for attempt in range(1, 3):
             attempts = attempt
@@ -462,6 +465,7 @@ async def _invoke_json_model(
                 messages=call_messages,
                 temperature=temperature,
                 expect_json=True,
+                extra_body=fast_extra_body,
             )
             usage.prompt += pt
             usage.completion += ct

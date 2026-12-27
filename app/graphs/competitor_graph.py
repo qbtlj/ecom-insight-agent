@@ -22,7 +22,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from openai import AsyncOpenAI
 
-from app.core.config import settings
+from app.core.config import get_fast_task_extra_body, settings
 from app.pipelines.map_reduce import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAP_REDUCE_THRESHOLD,
@@ -222,6 +222,7 @@ async def _plan_dimensions(
         return {}
     messages = build_taxonomy_plan_messages(payloads)
     try:
+        # 前置维度规划属于轻量结构化快任务，按配置关闭思考模式加速返回
         raw_text, *_ = await asyncio.wait_for(
             _call_chat_completion(
                 client,
@@ -229,6 +230,7 @@ async def _plan_dimensions(
                 messages=messages,
                 temperature=temperature,
                 expect_json=True,
+                extra_body=get_fast_task_extra_body(model=model),
             ),
             timeout=TAXONOMY_PLAN_TIMEOUT_SECONDS,
         )

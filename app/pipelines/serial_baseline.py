@@ -23,7 +23,7 @@ from openai import AsyncOpenAI, BadRequestError, RateLimitError
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from app.core.config import settings
+from app.core.config import get_fast_task_extra_body, settings
 from app.db.models import Product, Review
 from app.db.session import async_session_factory
 from app.prompts.analysis import (
@@ -422,6 +422,7 @@ async def _call_chat_completion(
     messages: list[dict[str, str]],
     temperature: float,
     expect_json: bool = False,
+    extra_body: dict[str, Any] | None = None,
 ) -> tuple[str, int, int, int]:
     kwargs: dict[str, Any] = {
         "model": model,
@@ -430,6 +431,8 @@ async def _call_chat_completion(
     }
     if expect_json:
         kwargs["response_format"] = {"type": "json_object"}
+    if extra_body is not None:
+        kwargs["extra_body"] = extra_body
 
     # 遇到上游 429 RPM/TPM 限流时做退避重试，避免并发 Map 批次被短窗口打挂
     rl_retries = 0
@@ -599,6 +602,8 @@ async def _analyze_single_competitor(
             "prompt_version": PROMPT_VERSION,
         },
     ) as gen:
+        # 单品结构化痛点提取属于快任务，按配置透传关闭思考参数
+        fast_extra_body = get_fast_task_extra_body(model=model)
         call_messages = list(messages)
         for attempt in range(1, 3):
             attempts = attempt
@@ -608,6 +613,7 @@ async def _analyze_single_competitor(
                 messages=call_messages,
                 temperature=temperature,
                 expect_json=True,
+                extra_body=fast_extra_body,
             )
             prompt_tokens += pt
             completion_tokens += ct
