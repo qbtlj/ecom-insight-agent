@@ -35,7 +35,7 @@ from app.schemas.insight import (  # noqa: E402
 from app.services import redis_guard  # noqa: E402
 
 
-def _make_insight(sku: str, name: str, category: str = "平板电脑", price: float = 84.99) -> CompetitorInsight:
+def _make_insight(sku: str, name: str, category: str = "充电宝", price: float = 84.99) -> CompetitorInsight:
     return CompetitorInsight(
         sku=sku,
         product_name=name,
@@ -43,11 +43,11 @@ def _make_insight(sku: str, name: str, category: str = "平板电脑", price: fl
         platform="Amazon-DE",
         price=price,
         total_reviews=80,
-        sentiment_summary=f"{name} 性价比高，但续航与系统兼容存在明显吐槽。",
+        sentiment_summary=f"{name} 快充功率突出，但部分用户反馈发热与容量衰减。",
         top_pain_points=[
             PainPointItem(
                 dimension="battery",
-                summary="重度视频播放掉电较快",
+                summary="长期使用后实际容量缩水",
                 severity="high",
                 mention_estimate=12,
                 exact_mention_count=12,
@@ -55,20 +55,20 @@ def _make_insight(sku: str, name: str, category: str = "平板电脑", price: fl
                 evidence_review_ids=[f"PUB-{sku}-001", f"PUB-{sku}-002"],
             )
         ],
-        top_strengths=[f"大屏观影性价比突出（PUB-{sku}-010）"],
+        top_strengths=[f"笔记本高功率快充体验稳定（PUB-{sku}-010）"],
     )
 
 
 def test_single_vs_multi_report_title_and_prompt_routing() -> None:
     """验证单品与多竞品自动分流标题、System Prompt 及运营/供应链双视角要求。"""
-    p1 = _make_insight("B0FJ639LWB", "Hasskya Tablet 10 Zoll", category="平板电脑")
-    p2 = _make_insight("B0H39FXPD9", "Tablet 10 Zoll mit Hülle", category="平板电脑")
+    p1 = _make_insight("B0BYNZXFM2", "Anker Prime Powerbank 200W", category="充电宝")
+    p2 = _make_insight("B0CXHNGDC1", "UGREEN Nexode Pro 130W", category="充电宝")
     p_no_cat = _make_insight("SKU-X", "Generic Item", category="")
 
     # 1. 标题自动分流（单品 vs 多竞品 + 缺品类兜底）
-    assert resolve_synthesis_report_title([p1]) == "# 平板电脑 单品深度痛点报告"
+    assert resolve_synthesis_report_title([p1]) == "# 充电宝 单品深度痛点报告"
     assert resolve_synthesis_report_title([p_no_cat]) == "# 电商单品深度痛点报告"
-    assert resolve_synthesis_report_title([p1, p2]) == "# 平板电脑 竞品痛点洞察报告"
+    assert resolve_synthesis_report_title([p1, p2]) == "# 充电宝 竞品痛点洞察报告"
     assert resolve_synthesis_report_title([p_no_cat, p_no_cat.model_copy(update={"sku": "SKU-Y"})]) == "# 电商竞品痛点洞察报告"
 
     # 2. 单品 Prompt 分流：严禁虚构竞品 + 含 4 大单品章节及运营/供应链双视角
@@ -81,26 +81,26 @@ def test_single_vs_multi_report_title_and_prompt_routing() -> None:
     assert "运营立即可执行" in single_msgs[0]["content"]
     assert "产品与供应链改进" in single_msgs[0]["content"]
     assert "严禁虚构" in single_msgs[0]["content"]
-    assert "# 平板电脑 单品深度痛点报告" in single_msgs[1]["content"]
+    assert "# 充电宝 单品深度痛点报告" in single_msgs[1]["content"]
 
     # 3. 多竞品未指定 self_sku：走竞品对比 Prompt，保持中立双视角
     multi_neutral = build_synthesis_report_messages([p1, p2])
     assert multi_neutral[0]["content"] == SYNTHESIS_REPORT_SYSTEM_PROMPT
-    assert "# 平板电脑 竞品痛点洞察报告" in multi_neutral[1]["content"]
+    assert "# 充电宝 竞品痛点洞察报告" in multi_neutral[1]["content"]
     assert "中立横向竞品对比" in multi_neutral[1]["content"]
     assert "进攻策略" not in multi_neutral[1]["content"]
 
 
 def test_build_synthesis_report_messages_injects_self_sku_attack_defense() -> None:
     """验证多竞品模式传入 self_sku 时明确标注本品并注入进攻/防守与卡位策略指令。"""
-    p1 = _make_insight("B0FJ639LWB", "Hasskya Tablet 10 Zoll", price=84.99)
-    p2 = _make_insight("B0GS1Y22WL", "UBDXBD Tablet 10 Zoll", price=89.99)
+    p1 = _make_insight("B0BYNZXFM2", "Anker Prime Powerbank 200W", price=84.99)
+    p2 = _make_insight("B0GGYG4RZ7", "Baseus FC41 100W Powerbank", price=44.99)
 
-    msgs = build_synthesis_report_messages([p1, p2], focus="德亚转化与退货", self_sku="B0FJ639LWB")
+    msgs = build_synthesis_report_messages([p1, p2], focus="德亚转化与退货", self_sku="B0BYNZXFM2")
     assert msgs[0]["content"] == SYNTHESIS_REPORT_SYSTEM_PROMPT
     user_content = msgs[1]["content"]
-    assert "本品为 `B0FJ639LWB`" in user_content
-    assert "Hasskya Tablet 10 Zoll" in user_content
+    assert "本品为 `B0BYNZXFM2`" in user_content
+    assert "Anker Prime Powerbank 200W" in user_content
     assert "其余 SKU 均为竞品" in user_content
     assert "进攻策略" in user_content
     assert "防守与卡位策略" in user_content
@@ -148,7 +148,7 @@ async def test_analyze_stream_validates_self_sku_and_forwards_to_synthesis(
     async def fake_create(**kwargs):
         captured_messages.append(kwargs["messages"])
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="# 平板电脑 竞品痛点洞察报告\n\n本品攻防测试"))],
+            choices=[SimpleNamespace(message=SimpleNamespace(content="# 充电宝 竞品痛点洞察报告\n\n本品攻防测试"))],
             usage=SimpleNamespace(prompt_tokens=50, completion_tokens=30, total_tokens=80),
         )
 
@@ -160,9 +160,9 @@ async def test_analyze_stream_validates_self_sku_and_forwards_to_synthesis(
         return [
             ProductReviewsPayload(
                 sku=sku,
-                product_name=f"Tab {sku}",
+                product_name=f"PowerBank {sku}",
                 brand="Brand",
-                category="平板电脑",
+                category="充电宝",
                 platform="Amazon-DE",
                 price=84.99,
                 reviews=[

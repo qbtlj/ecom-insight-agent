@@ -230,14 +230,14 @@ def test_multi_category_prompts_and_dynamic_report_title() -> None:
         assert "TWS 主动降噪蓝牙耳机赛道" not in prompt
         assert "中英文" not in prompt
 
-    tablet_insight = CompetitorInsight(
-        sku="B0FJ639LWB",
-        product_name="Hasskya Tablet 10 Zoll",
-        category="平板电脑",
+    powerbank_insight = CompetitorInsight(
+        sku="B0BYNZXFM2",
+        product_name="Anker Prime Powerbank 20000mAh 200W",
+        category="充电宝",
         platform="Amazon-DE",
-        price=89.99,
-        total_reviews=100,
-        sentiment_summary="性价比高但部分用户反馈充电与续航问题",
+        price=84.99,
+        total_reviews=95,
+        sentiment_summary="高功率输出表现突出，但部分用户反馈重量与耐用性问题",
     )
     earbud_insight = CompetitorInsight(
         sku="SKU-A",
@@ -257,28 +257,28 @@ def test_multi_category_prompts_and_dynamic_report_title() -> None:
         sentiment_summary="一般",
     )
 
-    msg_tablet_single = build_synthesis_report_messages([tablet_insight])[1]["content"]
+    msg_pb_single = build_synthesis_report_messages([powerbank_insight])[1]["content"]
     msg_earbud_single = build_synthesis_report_messages([earbud_insight])[1]["content"]
     msg_fallback_single = build_synthesis_report_messages([no_cat_insight])[1]["content"]
 
-    assert "# 平板电脑 单品深度痛点报告" in msg_tablet_single
+    assert "# 充电宝 单品深度痛点报告" in msg_pb_single
     assert "# TWS 主动降噪蓝牙耳机 单品深度痛点报告" in msg_earbud_single
     assert "# 电商单品深度痛点报告" in msg_fallback_single
 
     # 多竞品（>= 2 款）保持竞品痛点洞察报告标题
-    tablet_2 = tablet_insight.model_copy(update={"sku": "B0H39FXPD9"})
+    pb_2 = powerbank_insight.model_copy(update={"sku": "B0CXHNGDC1"})
     earbud_2 = earbud_insight.model_copy(update={"sku": "SKU-B"})
     no_cat_2 = no_cat_insight.model_copy(update={"sku": "SKU-Y"})
-    assert "# 平板电脑 竞品痛点洞察报告" in build_synthesis_report_messages([tablet_insight, tablet_2])[1]["content"]
+    assert "# 充电宝 竞品痛点洞察报告" in build_synthesis_report_messages([powerbank_insight, pb_2])[1]["content"]
     assert "# TWS 主动降噪蓝牙耳机 竞品痛点洞察报告" in build_synthesis_report_messages([earbud_insight, earbud_2])[1]["content"]
     assert "# 电商竞品痛点洞察报告" in build_synthesis_report_messages([no_cat_insight, no_cat_2])[1]["content"]
 
 
 @pytest.mark.asyncio
 async def test_get_presets_dynamic_db_skus_and_empty_fallback() -> None:
-    """验证 GET /api/presets 动态返回 products 表中新入库的亚马逊平板 SKU，空库时回退默认列表。"""
+    """验证 GET /api/presets 动态返回 products 表中新入库的亚马逊充电宝 SKU，空库时回退默认列表。"""
     db_products = [
-        {"sku": "B0FJ639LWB", "name": "Hasskya Tablet 10 Zoll", "category": "平板电脑", "platform": "Amazon-DE", "price": 89.99},
+        {"sku": "B0BYNZXFM2", "name": "Anker Prime Powerbank 20000mAh 200W", "category": "充电宝", "platform": "Amazon-DE", "price": 84.99},
         {"sku": "SKU-A", "name": "AeroSound Pro X", "platform": "Amazon", "price": 59.99},
     ]
 
@@ -303,8 +303,8 @@ async def test_get_presets_dynamic_db_skus_and_empty_fallback() -> None:
     assert resp_dyn.status_code == 200
     dyn_body = resp_dyn.json()
     assert len(dyn_body["presets"]) == 3
-    assert [item["sku"] for item in dyn_body["available_skus"]] == ["B0FJ639LWB", "SKU-A"]
-    assert [item["category"] for item in dyn_body["available_skus"]] == ["平板电脑", ""]
+    assert [item["sku"] for item in dyn_body["available_skus"]] == ["B0BYNZXFM2", "SKU-A"]
+    assert [item["category"] for item in dyn_body["available_skus"]] == ["充电宝", ""]
 
     assert resp_empty.status_code == 200
     empty_items = resp_empty.json()["available_skus"]
@@ -320,24 +320,24 @@ async def test_reviews_by_ids_translate_cache_batch_llm_and_fail_open(
     store = {
         "REV-DE1": {
             "review_id": "REV-DE1",
-            "sku": "B0FJ639LWB",
-            "product_name": "Hasskya Tablet",
+            "sku": "B0BYNZXFM2",
+            "product_name": "Anker Prime Powerbank",
             "platform": "Amazon-DE",
             "rating": 5,
-            "title": "Tolles Tablet",
-            "content": "Läuft flüssig im Alltag.",
+            "title": "Tolle Powerbank",
+            "content": "Lädt Laptop und Handy sehr schnell.",
             "language": "de",
             "helpful_votes": 2,
             "review_date": date(2026, 12, 6),
         },
         "REV-FR1": {
             "review_id": "REV-FR1",
-            "sku": "B0FJ639LWB",
-            "product_name": "Hasskya Tablet",
+            "sku": "B0BYNZXFM2",
+            "product_name": "Anker Prime Powerbank",
             "platform": "Amazon-DE",
             "rating": 1,
             "title": "Mehr laden",
-            "content": "Das Tablet lädt nicht mehr.",
+            "content": "Die Powerbank lädt nicht mehr.",
             "language": "fr",
             "helpful_votes": 0,
             "review_date": date(2026, 9, 22),
@@ -425,7 +425,7 @@ async def test_reviews_by_ids_translate_cache_batch_llm_and_fail_open(
 
     assert resp_fail_open.status_code == 200
     item = resp_fail_open.json()["items"][0]
-    assert item["content"] == "Das Tablet lädt nicht mehr."
+    assert item["content"] == "Die Powerbank lädt nicht mehr."
     assert item["title_zh"] is None
     assert item["content_zh"] is None
 
@@ -443,8 +443,8 @@ async def test_reviews_translate_concurrent_batches_partial_success(
     store = {
         f"REV-DE{i}": {
             "review_id": f"REV-DE{i}",
-            "sku": "B0FJ639LWB",
-            "product_name": "Hasskya Tablet",
+            "sku": "B0BYNZXFM2",
+            "product_name": "Anker Prime Powerbank",
             "platform": "Amazon-DE",
             "rating": 2,
             "title": f"Titel {i}",

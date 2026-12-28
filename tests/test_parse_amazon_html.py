@@ -47,6 +47,7 @@ def test_german_date_helpful_rating_and_language_parsers() -> None:
     assert parse_review_language("Ursprüngliche Sprache: Englisch, übersetzt von Amazon") == "en"
     assert parse_review_language("Ursprüngliche Sprache: Niederländisch, übersetzt von Amazon") == "nl"
     assert parse_review_language("Ursprüngliche Sprache: Schwedisch, übersetzt von Amazon") == "sv"
+    assert parse_review_language("Rezensionen auf Deutsch übersetzen") == "en"
     assert parse_review_language("无语言标注的德国本土评论") == "de"
 
     # 4. 噪声清理
@@ -118,7 +119,7 @@ def test_parse_amazon_html_domestic_foreign_video_noise_and_dedup(tmp_path: Path
     assert r1["sku"] == "B0TEST1234"
     assert r1["product_name"] == "MockPad 10 Zoll Android 15"
     assert r1["brand"] == "MockBrand"
-    assert r1["category"] == "平板电脑"
+    assert r1["category"] == "充电宝"
     assert r1["price"] == "99.99"
     assert r1["platform"] == "Amazon-DE"
     assert r1["rating"] == "5"

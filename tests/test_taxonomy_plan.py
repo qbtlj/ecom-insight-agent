@@ -32,7 +32,7 @@ from app.services import redis_guard  # noqa: E402
 
 
 def _make_payload(sku: str, critical_count: int = 8, praise_count: int = 4) -> ProductReviewsPayload:
-    """构造含中差评与好评的模拟平板竞品负载。"""
+    """构造含中差评与好评的模拟充电宝竞品负载。"""
     reviews: list[ReviewRecord] = []
     for i in range(1, critical_count + 1):
         reviews.append(
@@ -40,7 +40,7 @@ def _make_payload(sku: str, critical_count: int = 8, praise_count: int = 4) -> P
                 review_id=f"PUB-{sku}-{i:03d}",
                 rating=1 if i % 2 else 3,
                 title=f"Issue {i}",
-                content=f"{sku} screen flicker and slow wifi issue detail #{i} " + ("x" * 200),
+                content=f"{sku} overheating and usb-c port drop detail #{i} " + ("x" * 200),
                 language="en",
                 helpful_votes=2,
             )
@@ -58,11 +58,11 @@ def _make_payload(sku: str, critical_count: int = 8, praise_count: int = 4) -> P
         )
     return ProductReviewsPayload(
         sku=sku,
-        product_name=f"TabPro {sku}",
+        product_name=f"PowerBankPro {sku}",
         brand="TestBrand",
-        category="平板电脑",
+        category="充电宝",
         platform="Amazon-DE",
-        price=84.99,
+        price=59.98,
         reviews=reviews,
     )
 
@@ -83,8 +83,8 @@ def test_build_taxonomy_plan_messages_samples_critical_reviews_and_truncates() -
     assert messages[0]["content"] == TAXONOMY_PLAN_SYSTEM_PROMPT
 
     user_text = messages[1]["content"]
-    assert "平板电脑" in user_text
-    assert "TabPro TAB-A" in user_text and "TabPro TAB-B" in user_text
+    assert "充电宝" in user_text
+    assert "PowerBankPro TAB-A" in user_text and "PowerBankPro TAB-B" in user_text
     # 绝不抽入 5 星好评，且总抽样条数为 12（A、B 各 6 条）
     assert "PRAISE_ONLY_MARKER" not in user_text
     assert "抽样 1-3 星中差评（共 12 条）" in user_text
@@ -215,10 +215,10 @@ async def test_sse_plan_event_and_cache_replay_carry_planned_dimensions(
         sku = "TAB-A" if "sku: TAB-A" in user_prompt else "TAB-B"
         insight_json = {
             "sku": sku,
-            "product_name": f"TabPro {sku}",
-            "category": "平板电脑",
+            "product_name": f"PowerBankPro {sku}",
+            "category": "充电宝",
             "platform": "Amazon-DE",
-            "price": 84.99,
+            "price": 59.98,
             "total_reviews": 2,
             "sentiment_summary": f"{sku} 屏幕与续航反馈明显。",
             "top_pain_points": [
@@ -242,7 +242,7 @@ async def test_sse_plan_event_and_cache_replay_carry_planned_dimensions(
         return [_make_payload(sku, critical_count=2, praise_count=0) for sku in skus]
 
     async def fake_synthesizer(insights):
-        return "# 平板电脑 竞品痛点洞察报告\n\n测试汇总", StepMetrics(
+        return "# 充电宝 竞品痛点洞察报告\n\n测试汇总", StepMetrics(
             step="synthesize_report", duration_seconds=0.01, model="mock"
         )
 

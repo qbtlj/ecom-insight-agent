@@ -1,7 +1,7 @@
 # Ecom-Insight-Agent — 跨境电商评论痛点挖掘与竞品洞察 Multi-Agent 平台
 
 > 定位：**跨境电商评论痛点挖掘与竞品洞察 Multi-Agent 平台（准生产级沙箱）**  
-> 数据来源：**多竞品脱敏仿真环境 + 真实 Amazon.de 4 款平板 7 语种离线评论解析 + 公开格式 CSV 解耦导入**
+> 数据来源：**多竞品脱敏仿真环境 + 真实 Amazon.de 4 款充电宝德英双语离线评论解析 + 公开格式 CSV 解耦导入**
 
 - **线上沙箱 / 在线体验**：`[待补充：在线访问链接]`
 - **90s 演示视频**：`[待补充：演示视频链接]`
@@ -109,7 +109,7 @@ flowchart TB
 ## 4. 核心工程亮点
 
 1. **真实多语种跨品类适配（数据层与 Agent 零耦合）**
-   - 内置亚马逊德国站离线 HTML 解析器（`scripts/parse_amazon_html.py`），兼容新 DOM（`arp-review`）德国本土与跨站聚合评论，自动解析 12 个德语月份、有用数、7+ 欧洲语种标注（`de/en/fr/it/es/nl/sv` 等），剥离内嵌视频播放器噪声并去重，已实战接入 4 款真实 Amazon.de 平板电脑（289 条多语种真评）。
+   - 内置亚马逊德国站离线 HTML 解析器（`scripts/parse_amazon_html.py`），兼容新 DOM（`arp-review`）德国本土与跨站聚合评论，自动解析 12 个德语月份、有用数与多语种标注（`de/en/fr/it/es/nl/sv` 等），剥离内嵌视频播放器噪声并去重，已实战接入 4 款真实 Amazon.de 20000mAh 快充充电宝（Anker / Baseus / INIU / UGREEN，共 371 条德英真实评论）。
    - 提供公开格式 CSV 幂等导入工具（`scripts/import_public_reviews.py`），兼容多种公开数据集列名别名，按内容哈希生成确定性 `review_id` 并通过 PostgreSQL `INSERT ... ON CONFLICT DO NOTHING` 实现幂等入库；Prompt 全量去除品类硬编码，前端支持按品类视觉分组与跨品类勾选软防呆提醒。
 
 2. **前置 `plan` 动态维度规划（消除并发同义维度分裂）**
@@ -161,8 +161,8 @@ ecom-insight-agent/
 │   ├── run_serial_baseline.py       # 串行基线实测脚本
 │   ├── run_parallel_graph.py        # LangGraph Send 4 路并行对比实测脚本
 │   └── run_map_reduce_benchmark.py  # 330 条海量长评论 Map-Reduce 压降与护栏实测脚本
-├── data/                            # 公开格式样例 CSV 与 Amazon.de 平板离线评论样本
-├── tests/                           # 10 个测试模块，共 38 项自动化单元测试
+├── data/                            # 公开格式样例 CSV 与 Amazon.de 充电宝离线评论样本
+├── tests/                           # 11 个测试模块，共 40 项自动化单元测试
 ├── requirements.txt
 └── .env.example
 ```
@@ -212,8 +212,8 @@ cp .env.example .env
 .venv/bin/python scripts/import_public_reviews.py --csv data/public_sample_reviews.csv
 
 # 4. （可选）离线解析 Amazon.de 评论页 HTML 为标准 CSV 并幂等入库
-.venv/bin/python scripts/parse_amazon_html.py --dir data --out data/amazon_de_4_tablets.csv
-.venv/bin/python scripts/import_public_reviews.py --csv data/amazon_de_4_tablets.csv
+.venv/bin/python scripts/parse_amazon_html.py --dir data --out data/amazon_de_4_powerbanks.csv
+.venv/bin/python scripts/import_public_reviews.py --csv data/amazon_de_4_powerbanks.csv
 ```
 
 ### 6.3 启动服务与访问工作台
@@ -233,7 +233,7 @@ cp .env.example .env
 .venv/bin/pytest tests/ -v
 ```
 
-当前实测结果：**`38 passed`**（覆盖 `tests/` 下全部 10 个测试模块，全部通过）。
+当前实测结果：**`40 passed`**（覆盖 `tests/` 下全部 11 个测试模块，全部通过）。
 
 ### 6.5 复现基准对照实测（需配置真实 LLM Key）
 

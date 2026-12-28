@@ -2,8 +2,8 @@
 
 用法:
     .venv/bin/python scripts/parse_amazon_html.py
-    .venv/bin/python scripts/parse_amazon_html.py --html "data/xxx.html" --out data/amazon_de_tablet_reviews.csv
-    .venv/bin/python scripts/parse_amazon_html.py --dir data --out data/amazon_de_tablet_reviews.csv --price 89.99
+    .venv/bin/python scripts/parse_amazon_html.py --html "data/xxx.html" --out data/amazon_de_4_powerbanks.csv
+    .venv/bin/python scripts/parse_amazon_html.py --dir data --out data/amazon_de_4_powerbanks.csv --price 59.98
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
-DEFAULT_OUTPUT_CSV = DEFAULT_DATA_DIR / "amazon_de_tablet_reviews.csv"
+DEFAULT_OUTPUT_CSV = DEFAULT_DATA_DIR / "amazon_de_4_powerbanks.csv"
 
 CSV_COLUMNS = [
     "sku",
@@ -146,12 +146,15 @@ def parse_german_helpful_votes(raw: str) -> int:
 
 
 def parse_review_language(raw: str) -> str:
-    """从 'Ursprüngliche Sprache: ...' 提取语言码，未标注默认 'de'。"""
-    match = _ORIG_LANG_RE.search(raw or "")
-    if not match:
-        return "de"
-    lang_name = match.group(1).strip().lower()
-    return LANGUAGE_MAP.get(lang_name, "de")
+    """从 'Ursprüngliche Sprache: ...' 提取语言码；未翻译但含德译按钮时标为 'en'，其余默认 'de'。"""
+    text = raw or ""
+    match = _ORIG_LANG_RE.search(text)
+    if match:
+        lang_name = match.group(1).strip().lower()
+        return LANGUAGE_MAP.get(lang_name, "de")
+    if re.search(r"auf\s+Deutsch\s+übersetzen", text, re.I):
+        return "en"
+    return "de"
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +291,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT_CSV, help="输出 CSV 路径")
     parser.add_argument("--sku", type=str, default="", help="手动覆盖 10 位 ASIN / SKU")
     parser.add_argument("--brand", type=str, default="", help="手动覆盖品牌名（留空自动提取）")
-    parser.add_argument("--category", type=str, default="平板电脑", help="商品类目（默认：平板电脑）")
+    parser.add_argument("--category", type=str, default="充电宝", help="商品类目（默认：充电宝）")
     parser.add_argument("--price", type=str, default="0.00", help="商品价格（默认：0.00）")
     parser.add_argument("--platform", type=str, default="Amazon-DE", help="平台标识（默认：Amazon-DE）")
     return parser.parse_args(argv)
