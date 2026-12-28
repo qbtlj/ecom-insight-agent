@@ -3,8 +3,10 @@
 > 定位：**跨境电商评论痛点挖掘与竞品洞察 Multi-Agent 平台（准生产级沙箱）**  
 > 数据来源：**多竞品脱敏仿真环境 + 真实 Amazon.de 4 款充电宝德英双语离线评论解析 + 公开格式 CSV 解耦导入**
 
-- **线上沙箱 / 在线体验**：`[待补充：在线访问链接]`
-- **90s 演示视频**：`[待补充：演示视频链接]`
+- **线上沙箱 / 在线体验**：http://124.221.36.113:8080/
+<img width="1508" height="789" alt="cdb" src="https://github.com/user-attachments/assets/761a0c6b-81bc-44e7-bcd6-13d700cd546f" />
+- **90s 演示视频**：
+https://github.com/user-attachments/assets/c392daa2-81c3-41d4-a272-b60bfe821e1c
 
 ---
 
