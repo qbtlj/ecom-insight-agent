@@ -694,11 +694,14 @@ async def _synthesize_report(
     tracer: _LangfuseTracer,
     focus: str | None = None,
     self_sku: str | None = None,
+    dimensions: dict[str, str] | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> tuple[str, StepMetrics]:
     """归并全部子 Agent 洞察后生成高密度中文 Markdown 报告（支持流式吐字与单品/本品分流）。"""
     step_name = "synthesize_report"
-    messages = build_synthesis_report_messages(insights, focus=focus, self_sku=self_sku)
+    messages = build_synthesis_report_messages(
+        insights, focus=focus, self_sku=self_sku, dimensions=dimensions
+    )
     trace_input = {
         "competitor_count": len(insights),
         "skus": [item.sku for item in insights],

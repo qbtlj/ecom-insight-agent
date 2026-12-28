@@ -16,6 +16,39 @@ PAIN_POINT_DIMENSIONS: tuple[str, ...] = (
     "anc_noise",
 )
 
+# 默认维度中文兜底表（与前端 app.js 的 DIMENSION_LABELS 保持一致；优先使用 plan 动态生成的维度表）
+DEFAULT_DIMENSION_LABELS: dict[str, str] = {
+    "battery": "续航/电池",
+    "comfort": "佩戴舒适度",
+    "connectivity": "连接稳定性",
+    "after_sales": "售后服务",
+    "logistics_packaging": "物流包装",
+    "call_quality": "通话收音",
+    "build_quality": "做工质感",
+    "build_quality_hardware": "硬件做工",
+    "anc_noise": "降噪/底噪",
+    "screen": "屏幕显示",
+    "screen_quality": "屏幕质量",
+    "display": "屏幕显示",
+    "display_quality": "屏幕显示",
+    "performance": "性能流畅度",
+    "charging": "充电问题",
+    "touch_control": "触控体验",
+    "camera": "拍照画质",
+    "audio": "扬声器/音质",
+    "audio_quality": "音频外放",
+    "sound_quality": "音质表现",
+    "storage": "存储空间",
+    "storage_memory": "存储/内存",
+    "software": "系统/软件",
+    "software_bugs": "系统缺陷",
+    "software_compatibility": "软件兼容",
+    "software_os_compatibility": "系统兼容",
+    "data_transfer": "数据传输",
+    "accessories": "配件问题",
+    "wifi": "Wi-Fi连接",
+}
+
 # 直通单品分析——某商品评论数 ≤ 60 条时，一次读完并输出结构化痛点/优势 JSON。
 SINGLE_COMPETITOR_SYSTEM_PROMPT = f"""你是一名资深的跨境电商用户之声（VOC）与产品洞察分析师，擅长跨品类、多语种商品评论挖掘。
 
@@ -75,6 +108,7 @@ SYNTHESIS_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商运营总监�
 
 严格约束：
 - **篇幅控制**：全文严格控制在 **1,000–1,400 中文字以内**，采用高密度精简表达（每个要点 1-2 句、表格单元格简洁、不写冗余铺垫），必须完整保留核心结论、各竞品 Top 痛点与真实 `review_id` 引用。
+- **痛点维度必须使用中文**：表格与正文中严禁直接输出英文 `snake_case` 维度 key（如 `capacity_actual`、`charging_speed`），请优先原样使用输入 JSON 中已映射好的中文 `dimension` 名称（与柱状图保持完全一致）；若个别维度仍为英文 key，请译为 2–6 字简洁中文名。
 - 仅依据实际输入 JSON 中存在的竞品与事实进行分析，不得凭空捏造数据、销量、评论内容或缺失竞品。
 - **所有引用的 `review_id` 必须原样来自输入 JSON 中对应竞品的证据列表，严禁编造新编号或把 A 产品的编号张冠李戴到 B 产品。**
 - 直接输出 Markdown 正文，不要在最外层包裹 ```markdown 代码块。"""
@@ -89,7 +123,7 @@ SINGLE_PRODUCT_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商运营总
 
 必须包含以下 4 个章节：
 1. `## 1. 核心诊断摘要`：用 3 条高密度要点概括该单品的整体口碑、最致命短板、最值得保留的核心卖点。
-2. `## 2. 核心痛点拆解`：使用精简 Markdown 表格，**按痛点维度逐行展开**，固定包含 5 列：`痛点维度 | 提及占比 | 严重度 | 典型问题与触发场景 | 关键证据 (review_id)`（提及占比优先依据 `mention_ratio` 或 `exact_mention_count / total_reviews` 精确展示）。
+2. `## 2. 核心痛点拆解`：使用精简 Markdown 表格，**按痛点维度逐行展开**，固定包含 5 列：`痛点维度 | 提及占比 | 严重度 | 典型问题与触发场景 | 关键证据 (review_id)`（痛点维度列必须使用中文维度名，优先原样使用输入中的中文 `dimension`，严禁输出英文 `snake_case`；提及占比优先依据 `mention_ratio` 或 `exact_mention_count / total_reviews` 精确展示）。
 3. `## 3. 核心优势与好评场景`：提炼用户真实认可的卖点与典型使用场景，每条关键结论后附真实 `review_id` 溯源。
 4. `## 4. 运营落地与产品改进建议`：明确拆分为两类可执行动作，每条关联对应痛点或好评并附真实 `review_id`：
    - **① 运营立即可执行（P0/P1）**：Listing 预期管理 / 五点描述与 A+ 避坑文案（提前拦截差评、降低退货率）、从好评提炼的高转化细分场景与广告卖点、高频问题 QA / 售后指引卡；
@@ -97,6 +131,7 @@ SINGLE_PRODUCT_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商运营总
 
 严格约束：
 - **篇幅控制**：全文严格控制在 **1,000–1,400 中文字以内**，高密度直奔可执行动作，不写冗余铺垫。
+- **痛点维度必须使用中文**：全文及表格中严禁直接输出英文 `snake_case` 维度 key（如 `capacity_actual`、`charging_speed`），必须统一使用输入中的中文 `dimension`（与柱状图保持完全一致）；若个别维度仍为英文 key，请译为 2–6 字简洁中文名。
 - 仅依据输入 JSON 中该单品的真实数据进行诊断，不得捏造其他商品、销量或未出现的评论事实。
 - **所有引用的 `review_id` 必须原样来自输入 JSON 的证据列表，严禁编造或改写编号。**
 - 直接输出 Markdown 正文，不要在最外层包裹 ```markdown 代码块。"""
@@ -245,18 +280,40 @@ def resolve_synthesis_report_title(insights: Sequence[CompetitorInsight]) -> str
     return f"# {' / '.join(categories)} 竞品痛点洞察报告"
 
 
+def _resolve_dimension_label(dim: str, dimensions: dict[str, str] | None = None) -> str:
+    """将英文维度 key 映射为中文显示名（优先使用 plan 动态表，其次默认表），与前端柱状图对齐。"""
+    raw = str(dim or "").strip()
+    key = raw.lower()
+    if dimensions:
+        if raw in dimensions and str(dimensions[raw]).strip():
+            return str(dimensions[raw]).strip()
+        for k, v in dimensions.items():
+            if k.strip().lower() == key and str(v).strip():
+                return str(v).strip()
+    return DEFAULT_DIMENSION_LABELS.get(key, raw)
+
+
+def _serialize_insights_for_report(
+    insights: Sequence[CompetitorInsight],
+    dimensions: dict[str, str] | None = None,
+) -> str:
+    """序列化洞察 JSON 供报告汇总使用，并确定性替换痛点 dimension 为中文名（不修改原对象）。"""
+    dumped = [item.model_dump(mode="json") for item in insights]
+    for item in dumped:
+        for pp in item.get("top_pain_points", []):
+            pp["dimension"] = _resolve_dimension_label(pp.get("dimension", ""), dimensions)
+    return json.dumps(dumped, ensure_ascii=False, indent=2)
+
+
 def build_synthesis_report_messages(
     insights: Sequence[CompetitorInsight],
     focus: str | None = None,
     self_sku: str | None = None,
+    dimensions: dict[str, str] | None = None,
 ) -> list[dict[str, str]]:
-    """构造报告汇总对话消息：自动按单品/多竞品分流模板，并在指定 self_sku 时注入攻防指令。"""
+    """构造报告汇总对话消息：自动按单品/多竞品分流模板，并统一替换中文维度名。"""
     report_title = resolve_synthesis_report_title(insights)
-    serialized = json.dumps(
-        [item.model_dump(mode="json") for item in insights],
-        ensure_ascii=False,
-        indent=2,
-    )
+    serialized = _serialize_insights_for_report(insights, dimensions=dimensions)
     focus_line = (
         f"本次分析侧重点：{focus.strip()}（请在结论与建议中重点围绕该方向展开）。\n"
         if focus and focus.strip()

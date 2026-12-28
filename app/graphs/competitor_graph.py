@@ -593,6 +593,8 @@ def build_competitor_graph(
         focus = str(state.get("focus") or DEFAULT_ANALYSIS_FOCUS)
         raw_self_sku = state.get("self_sku")
         self_sku = str(raw_self_sku).strip() if raw_self_sku and str(raw_self_sku).strip() else None
+        # 透传前置 plan 规划的中文维度映射表，使报告痛点维度与柱状图保持一致
+        dimensions = state.get("dimensions") or None
         sorted_insights = [
             CompetitorInsight.model_validate(item)
             for item in sorted(raw_insights, key=lambda x: str(x["sku"]))
@@ -658,6 +660,7 @@ def build_competitor_graph(
                 tracer=bound_tracer,  # type: ignore[arg-type]
                 focus=focus,
                 self_sku=self_sku,
+                dimensions=dimensions,
                 on_delta=delta_cb,
             )
             metric_dict = metric_obj.model_dump(mode="json")

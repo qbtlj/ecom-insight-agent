@@ -220,3 +220,164 @@ async def test_analyze_stream_validates_self_sku_and_forwards_to_synthesis(
     assert len(captured_messages) == 1
     assert "本品为 `SKU-A`" in captured_messages[0][1]["content"]
     assert "进攻策略" in captured_messages[0][1]["content"]
+
+
+def test_build_synthesis_report_messages_maps_dimensions_to_chinese_labels() -> None:
+    """验证单品与多竞品汇总 Prompt 均确定性将英文 dimension 映射为中文显示名（优先 plan 维度表）。"""
+    insight = CompetitorInsight(
+        sku="B0CXHNGDC1",
+        product_name="UGREEN Nexode Pro 130W",
+        category="充电宝",
+        platform="Amazon-DE",
+        price=59.98,
+        total_reviews=93,
+        sentiment_summary="快充与数显获好评，实际容量与充电速度存在吐槽。",
+        top_pain_points=[
+            PainPointItem(
+                dimension="capacity_actual",
+                summary="实际可用容量低于标称",
+                severity="high",
+                mention_estimate=18,
+                exact_mention_count=18,
+                mention_ratio=0.1935,
+                evidence_review_ids=["PUB-B0CXHNGDC1-001"],
+            ),
+            PainPointItem(
+                dimension="charging_speed",
+                summary="多口同时输出时降功率",
+                severity="high",
+                mention_estimate=14,
+                exact_mention_count=14,
+                mention_ratio=0.1505,
+                evidence_review_ids=["PUB-B0CXHNGDC1-002"],
+            ),
+            PainPointItem(
+                dimension="after_sales",
+                summary="售后响应较慢",
+                severity="medium",
+                mention_estimate=5,
+                exact_mention_count=5,
+                mention_ratio=0.0538,
+                evidence_review_ids=["PUB-B0CXHNGDC1-003"],
+            ),
+        ],
+        top_strengths=["TFT 彩屏直观显示功率（PUB-B0CXHNGDC1-010）"],
+    )
+    planned_dims = {"capacity_actual": "实际容量", "charging_speed": "充电速度"}
+
+    msgs = build_synthesis_report_messages([insight], dimensions=planned_dims)
+    user_text = msgs[1]["content"]
+
+    assert '"dimension": "实际容量"' in user_text
+    assert '"dimension": "充电速度"' in user_text
+    assert '"dimension": "售后服务"' in user_text
+    assert '"dimension": "capacity_actual"' not in user_text
+    assert '"dimension": "charging_speed"' not in user_text
+    # 确认原 Pydantic 对象未被原地修改（保持英文 key 供图表与契约兼容）
+    assert insight.top_pain_points[0].dimension == "capacity_actual"
+
+
+@pytest.mark.asyncio
+async def test_synthesize_report_node_receives_planned_dimensions_end_to_end() -> None:
+    """端到端验证前置 plan 规划的中文维度表会被透传到单品汇总 LLM 的 Prompt 中。"""
+    from app.prompts.analysis import TAXONOMY_PLAN_SYSTEM_PROMPT
+
+    captured_synth_prompts: list[str] = []
+
+    async def fake_create(**kwargs):
+        messages = kwargs["messages"]
+        sys_prompt = messages[0]["content"]
+        if sys_prompt == TAXONOMY_PLAN_SYSTEM_PROMPT:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {"dimensions": {"capacity_actual": "实际容量", "charging_speed": "充电速度"}},
+                                ensure_ascii=False,
+                            )
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=40, completion_tokens=20, total_tokens=60),
+            )
+        if sys_prompt == SINGLE_PRODUCT_REPORT_SYSTEM_PROMPT:
+            captured_synth_prompts.append(messages[1]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="# 充电宝 单品深度痛点报告\n\n| 实际容量 |"))],
+                usage=SimpleNamespace(prompt_tokens=60, completion_tokens=30, total_tokens=90),
+            )
+        # 单品分析调用
+        insight_payload = {
+            "sku": "B0CXHNGDC1",
+            "product_name": "UGREEN Nexode Pro 130W",
+            "category": "充电宝",
+            "platform": "Amazon-DE",
+            "price": 59.98,
+            "total_reviews": 1,
+            "sentiment_summary": "实际容量偏低",
+            "top_pain_points": [
+                {
+                    "dimension": "capacity_actual",
+                    "summary": "实际容量不足",
+                    "severity": "high",
+                    "mention_estimate": 1,
+                    "evidence_review_ids": ["PUB-B0CXHNGDC1-001"],
+                }
+            ],
+            "top_strengths": ["数显清晰"],
+        }
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(insight_payload, ensure_ascii=False)))],
+            usage=SimpleNamespace(prompt_tokens=50, completion_tokens=25, total_tokens=75),
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
+
+    async def fake_loader(skus):
+        return [
+            ProductReviewsPayload(
+                sku=skus[0],
+                product_name="UGREEN Nexode Pro 130W",
+                brand="UGREEN",
+                category="充电宝",
+                platform="Amazon-DE",
+                price=59.98,
+                reviews=[
+                    ReviewRecord(
+                        review_id="PUB-B0CXHNGDC1-001",
+                        rating=2,
+                        title="Low capacity",
+                        content="Actual capacity feels much lower than 20000mAh.",
+                        language="en",
+                        helpful_votes=3,
+                    )
+                ],
+            )
+        ]
+
+    graph = build_competitor_graph(
+        client=fake_client,  # type: ignore[arg-type]
+        model="mock-deepseek",
+        reviews_loader=fake_loader,
+        use_map_reduce=True,
+        map_reduce_threshold=60,
+        stream_report=False,
+    )
+    final_state = await graph.ainvoke(
+        {
+            "skus": ["B0CXHNGDC1"],
+            "competitor_payloads": [],
+            "insights": [],
+            "step_metrics": [],
+            "report_markdown": "",
+            "synthesis_metrics": {},
+        }
+    )
+
+    assert final_state["dimensions"] == {"capacity_actual": "实际容量", "charging_speed": "充电速度"}
+    assert len(captured_synth_prompts) == 1
+    assert '"dimension": "实际容量"' in captured_synth_prompts[0]
+    assert '"dimension": "capacity_actual"' not in captured_synth_prompts[0]
