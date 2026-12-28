@@ -75,7 +75,7 @@ def _fake_completion_resp(content: str):
 
 
 def test_build_taxonomy_plan_messages_samples_critical_reviews_and_truncates() -> None:
-    """验证维度规划消息只抽样 1-3 星差评、轮询均摊且总抽样不超过 12 条并截断超长正文。"""
+    """验证维度规划消息只抽样 1-3 星差评、轮询均摊且总抽样不超过 16 条并截断超长正文。"""
     payloads = [_make_payload("TAB-A", critical_count=10), _make_payload("TAB-B", critical_count=10)]
     messages = build_taxonomy_plan_messages(payloads)
 
@@ -85,16 +85,16 @@ def test_build_taxonomy_plan_messages_samples_critical_reviews_and_truncates() -
     user_text = messages[1]["content"]
     assert "充电宝" in user_text
     assert "PowerBankPro TAB-A" in user_text and "PowerBankPro TAB-B" in user_text
-    # 绝不抽入 5 星好评，且总抽样条数为 12（A、B 各 6 条）
+    # 绝不抽入 5 星好评，且总抽样条数为 16（A、B 各 8 条）
     assert "PRAISE_ONLY_MARKER" not in user_text
-    assert "抽样 1-3 星中差评（共 12 条）" in user_text
-    assert user_text.count("- [TAB-A][") == 6
-    assert user_text.count("- [TAB-B][") == 6
+    assert "抽样 1-3 星中差评（共 16 条）" in user_text
+    assert user_text.count("- [TAB-A][") == 8
+    assert user_text.count("- [TAB-B][") == 8
     assert "..." in user_text
 
 
 def test_dimensions_guidance_injected_into_single_and_map_prompts() -> None:
-    """验证 dimensions=None 向后兼容，传入维度表时准确注入单竞品与 Map 批次 Prompt。"""
+    """验证 dimensions=None 向后兼容，传入维度表时准确注入严格闭合约束与 other 兜底。"""
     payload = _make_payload("TAB-A", critical_count=2, praise_count=0)
     dims = {"screen_display": "屏幕显示", "software_compatibility": "系统兼容"}
 
@@ -104,21 +104,23 @@ def test_dimensions_guidance_injected_into_single_and_map_prompts() -> None:
     assert "标准痛点维度表" not in plain_single
     assert "标准痛点维度表" not in plain_map
 
-    # 传入 dimensions 时两类 Prompt 均包含标准维度表及优先选用规则
+    # 传入 dimensions 时两类 Prompt 均包含严格闭合约束与 other 兜底
     guided_single = build_single_competitor_messages(payload, dimensions=dims)[1]["content"]
     guided_map = build_map_batch_messages(payload, payload.reviews, 1, 1, dimensions=dims)[1]["content"]
     for text in (guided_single, guided_map):
         assert "标准痛点维度表" in text
+        assert "严格闭合约束" in text
         assert "- screen_display: 屏幕显示" in text
         assert "- software_compatibility: 系统兼容" in text
+        assert "- other: 其他问题" in text
 
 
 @pytest.mark.asyncio
-async def test_plan_dimensions_success_truncates_to_10_and_normalizes_keys() -> None:
-    """验证 _plan_dimensions 成功解析、归一化 key 且最多保留 10 个维度。"""
+async def test_plan_dimensions_success_truncates_to_12_and_normalizes_keys() -> None:
+    """验证 _plan_dimensions 成功解析、归一化 key 且最多保留 12 个维度。"""
     raw_dims = {
         "battery_life": "续航电池",  # 应归一化为 battery
-        **{f"dim_{i}": f"维度{i}" for i in range(1, 13)},  # 共 13 项，应截断为 10 项
+        **{f"dim_{i}": f"维度{i}" for i in range(1, 15)},  # 共 15 项，应截断为 12 项
     }
 
     async def fake_create(**_kwargs):
@@ -129,7 +131,7 @@ async def test_plan_dimensions_success_truncates_to_10_and_normalizes_keys() -> 
     )
     result = await cg._plan_dimensions([_make_payload("TAB-A", critical_count=2)], fake_client, "mock-model")
 
-    assert len(result) == 10
+    assert len(result) == 12
     assert result["battery"] == "续航电池"
     assert "battery_life" not in result
 
@@ -289,3 +291,111 @@ async def test_sse_plan_event_and_cache_replay_carry_planned_dimensions(
         assert llm_calls["count"] == 3  # 未产生新 LLM 调用
         assert plan2["dimensions"] == planned_dims
         assert done2["cached"] is True
+
+
+@pytest.mark.asyncio
+async def test_closed_taxonomy_guardrail_folds_out_of_table_dimensions_to_other() -> None:
+    """验证 Map-Reduce 与直通模式均通过确定性护栏将表外维度（如 portability）归并到 other 并精确去重。"""
+    from app.pipelines.map_reduce import (
+        BatchAnalysisResult,
+        BatchPainPoint,
+        analyze_competitor_map_reduce,
+        constrain_dimension,
+    )
+    from app.prompts.analysis import build_synthesis_report_messages
+    from app.schemas.insight import CompetitorInsight, PainPointItem
+
+    allowed = {"capacity_actual": "容量虚标", "charging_speed": "充电速度"}
+    assert constrain_dimension("capacity_actual", allowed) == "capacity_actual"
+    assert constrain_dimension("portability", allowed) == "other"
+    assert constrain_dimension("weight_portability", allowed) == "other"
+    assert constrain_dimension("portability", None) == "portability"  # 无维度表时保持开放
+
+    # 1. Map-Reduce 模式：2 个批次分别造出 portability 和 weight_portability，应合并进唯一 other 并去重 ID
+    payload_mr = _make_payload("PB-MR", critical_count=6, praise_count=0)
+
+    async def fake_batch_analyzer(_p, batch_reviews, batch_idx, _batch_count):
+        ids = [r.review_id for r in batch_reviews]
+        extra_dim = "portability" if batch_idx == 1 else "weight_portability"
+        return (
+            BatchAnalysisResult(
+                batch_index=batch_idx,
+                pain_points=[
+                    BatchPainPoint(
+                        dimension="capacity_actual",
+                        summary=f"批次{batch_idx}容量偏低",
+                        severity="high",
+                        evidence_review_ids=[ids[0]],
+                    ),
+                    BatchPainPoint(
+                        dimension=extra_dim,
+                        summary=f"批次{batch_idx}偏重不便携",
+                        severity="low",
+                        evidence_review_ids=[ids[-1]],
+                    ),
+                ],
+                strengths=["快充稳定"],
+                batch_summary="测试摘要",
+            ),
+            StepMetrics(step=f"map_b{batch_idx}", duration_seconds=0.01, model="mock"),
+        )
+
+    res_mr = await analyze_competitor_map_reduce(
+        payload_mr,
+        map_reduce_threshold=3,
+        batch_size=3,
+        use_llm_reduce=False,
+        batch_analyzer=fake_batch_analyzer,
+        dimensions=allowed,
+    )
+    mr_dims = {pp.dimension: pp for pp in res_mr.insight.top_pain_points}
+    assert set(mr_dims.keys()) == {"capacity_actual", "other"}
+    assert mr_dims["other"].exact_mention_count == 2  # 两批表外维度合并去重
+
+    # 2. 直通模式：表外维度同样归入 other，且汇总报告序列化为中文“其他问题”
+    payload_direct = _make_payload("PB-DIR", critical_count=2, praise_count=0)
+
+    async def fake_direct_analyzer(p):
+        return (
+            CompetitorInsight(
+                sku=p.sku,
+                product_name=p.product_name,
+                category=p.category,
+                platform=p.platform,
+                price=p.price,
+                total_reviews=len(p.reviews),
+                sentiment_summary="测试直通",
+                top_pain_points=[
+                    PainPointItem(
+                        dimension="portability",
+                        summary="偏重",
+                        severity="low",
+                        mention_estimate=1,
+                        evidence_review_ids=[p.reviews[0].review_id],
+                    ),
+                    PainPointItem(
+                        dimension="weight_portability",
+                        summary="体积略大",
+                        severity="medium",
+                        mention_estimate=1,
+                        evidence_review_ids=[p.reviews[1].review_id],
+                    ),
+                ],
+                top_strengths=["做工不错"],
+            ),
+            StepMetrics(step="analyze_PB-DIR", duration_seconds=0.01, model="mock"),
+        )
+
+    res_dir = await analyze_competitor_map_reduce(
+        payload_direct,
+        map_reduce_threshold=60,
+        direct_analyzer=fake_direct_analyzer,
+        dimensions=allowed,
+    )
+    assert [pp.dimension for pp in res_dir.insight.top_pain_points] == ["other"]
+    assert res_dir.insight.top_pain_points[0].exact_mention_count == 2
+    assert res_dir.insight.top_pain_points[0].severity == "medium"
+
+    synth_msgs = build_synthesis_report_messages([res_dir.insight], dimensions=allowed)
+    assert '"dimension": "其他问题"' in synth_msgs[1]["content"]
+    assert "portability" not in synth_msgs[1]["content"]

@@ -262,6 +262,60 @@ def normalize_dimension(dimension: str) -> str:
     return _DIMENSION_ALIASES.get(slug, slug) if slug else "other"
 
 
+def constrain_dimension(
+    dimension: str,
+    allowed_dimensions: dict[str, str] | None = None,
+) -> str:
+    """归一化维度 key；存在前置规划维度表时执行严格闭合校验，表外维度统一归入 `other`。"""
+    normalized = normalize_dimension(dimension)
+    if not allowed_dimensions:
+        return normalized
+    allowed_keys = {normalize_dimension(k) for k in allowed_dimensions}
+    return normalized if normalized in allowed_keys else "other"
+
+
+def _constrain_insight_dimensions(
+    insight: CompetitorInsight,
+    allowed_dimensions: dict[str, str] | None,
+) -> CompetitorInsight:
+    """直通模式下的维度闭合硬护栏：将表外维度归入 `other` 并合并去重证据 ID。"""
+    if not allowed_dimensions or not insight.top_pain_points:
+        return insight
+    grouped: dict[str, dict[str, Any]] = {}
+    for pp in insight.top_pain_points:
+        dim = constrain_dimension(pp.dimension, allowed_dimensions)
+        bucket = grouped.setdefault(
+            dim,
+            {
+                "dimension": dim,
+                "summaries": [],
+                "severity": pp.severity,
+                "mention_estimate": 0,
+                "evidence_review_ids": [],
+            },
+        )
+        if pp.summary.strip():
+            bucket["summaries"].append(pp.summary.strip())
+        if _SEVERITY_RANK[pp.severity] > _SEVERITY_RANK[bucket["severity"]]:
+            bucket["severity"] = pp.severity
+        bucket["mention_estimate"] += pp.mention_estimate
+        bucket["evidence_review_ids"].extend(pp.evidence_review_ids)
+
+    constrained: list[PainPointItem] = []
+    for dim, bucket in grouped.items():
+        ids = _dedup_preserve_order(bucket["evidence_review_ids"])
+        constrained.append(
+            PainPointItem(
+                dimension=dim,
+                summary="；".join(_dedup_preserve_order(bucket["summaries"])) or f"{dim} 维度存在负面反馈",
+                severity=bucket["severity"],
+                mention_estimate=max(bucket["mention_estimate"], len(ids)),
+                evidence_review_ids=ids,
+            )
+        )
+    return insight.model_copy(update={"top_pain_points": constrained})
+
+
 def _dedup_preserve_order(items: Iterable[Any]) -> list[str]:
     """删除空和重复的"""
     seen: set[str] = set()
@@ -527,8 +581,9 @@ async def _invoke_json_model(
 
 def _merge_batch_results(
     batch_results: Sequence[BatchAnalysisResult],
+    allowed_dimensions: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Reduce 阶段之一：由 Python 确定性合并各批次痛点、优势与摘要。体现了归一化"""
+    """Reduce 阶段之一：由 Python 确定性合并各批次痛点、优势与摘要（支持维度闭合硬护栏）。"""
     grouped: dict[str, dict[str, Any]] = {}
     all_strengths: list[str] = []
     all_summaries: list[str] = []
@@ -539,7 +594,7 @@ def _merge_batch_results(
             all_summaries.append(batch.batch_summary.strip())
 
         for pp in batch.pain_points:
-            dim = normalize_dimension(pp.dimension)
+            dim = constrain_dimension(pp.dimension, allowed_dimensions)
             bucket = grouped.setdefault(
                 dim,
                 {
@@ -705,8 +760,9 @@ async def _run_direct_pass(ctx: _RunContext) -> tuple[CompetitorInsight, MapRedu
             dimensions=ctx.dimensions,
         )
 
-    # 无论过滤了多少水评，total_reviews 始终保持原始总评论数
+    # 无论过滤了多少水评，total_reviews 始终保持原始总评论数；按前置维度表收口表外维度
     candidate = candidate.model_copy(update={"total_reviews": ctx.total_reviews})
+    candidate = _constrain_insight_dimensions(candidate, ctx.dimensions)
     ctx.usage.add(step_m)
     stats = MapReduceStats(
         used_map_reduce=False,
@@ -855,8 +911,10 @@ async def _run_map_reduce_pass(ctx: _RunContext) -> tuple[CompetitorInsight, Map
         batch_results.append(res_obj)
         ctx.usage.add(met_obj)
 
-    # Reduce：Python 先完成维度归一化与 review_id 去重，再按需做 LLM 润色
-    merged, strengths, batch_summaries = _merge_batch_results(batch_results)
+    # Reduce：Python 先完成维度闭合归一化与 review_id 去重，再按需做 LLM 润色
+    merged, strengths, batch_summaries = _merge_batch_results(
+        batch_results, allowed_dimensions=ctx.dimensions
+    )
     polish: ReducePolishOutput | None = None
     if ctx.enable_llm_reduce and (merged or strengths or batch_summaries):
         polish = await _run_reduce_polish(

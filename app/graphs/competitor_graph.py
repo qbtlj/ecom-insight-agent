@@ -60,7 +60,7 @@ DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_ANALYSIS_FOCUS = "综合痛点与竞品对比"
 PARALLEL_TRACE_NAME = "parallel_competitor_graph"
 TAXONOMY_PLAN_TIMEOUT_SECONDS = 15.0
-MAX_PLANNED_DIMENSIONS = 10
+MAX_PLANNED_DIMENSIONS = 12
 
 ReviewsLoader = Callable[[Sequence[str]], Awaitable[list[ProductReviewsPayload]]]
 CompetitorAnalyzer = Callable[
@@ -217,7 +217,7 @@ async def _plan_dimensions(
     model: str | None,
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> dict[str, str]:
-    """前置轻量规划标准痛点维度表（最多 10 个，超时 15s，任何异常 Fail-Open 返回空字典）。"""
+    """前置轻量规划标准痛点维度表（最多 12 个，超时 15s，任何异常 Fail-Open 返回空字典）。"""
     if not payloads or client is None or not model:
         return {}
     messages = build_taxonomy_plan_messages(payloads)
@@ -238,7 +238,7 @@ async def _plan_dimensions(
         raw_dims = parsed.get("dimensions")
         if not isinstance(raw_dims, dict) or not raw_dims:
             return {}
-        # 清洗并归一化维度 key，确保与下游 Map-Reduce 命名一致，最多保留 10 个维度
+        # 清洗并归一化维度 key，确保与下游 Map-Reduce 命名一致，最多保留 12 个维度
         cleaned: dict[str, str] = {}
         for raw_key, raw_label in raw_dims.items():
             key = normalize_dimension(str(raw_key))

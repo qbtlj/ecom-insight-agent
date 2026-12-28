@@ -47,6 +47,7 @@ DEFAULT_DIMENSION_LABELS: dict[str, str] = {
     "data_transfer": "数据传输",
     "accessories": "配件问题",
     "wifi": "Wi-Fi连接",
+    "other": "其他问题",
 }
 
 # 直通单品分析——某商品评论数 ≤ 60 条时，一次读完并输出结构化痛点/优势 JSON。
@@ -137,13 +138,13 @@ SINGLE_PRODUCT_REPORT_SYSTEM_PROMPT = """你是一名资深跨境电商运营总
 - 直接输出 Markdown 正文，不要在最外层包裹 ```markdown 代码块。"""
 
 
-# 前置规划维度——看商品概况和抽样差评，定出 8–10 个互斥中英文标准痛点维度。
+# 前置规划维度——看商品概况和抽样差评，定出 8–12 个互斥中英文标准痛点维度。
 TAXONOMY_PLAN_SYSTEM_PROMPT = """你是一名资深的跨境电商用户之声（VOC）分类体系规划师，擅长跨品类、多语种商品评论痛点归类。
 
-你的任务是：结合本次待对比竞品的品类（`category`）、商品名称及抽样的 1-3 星中差评（支持中/英/德/法/西/意/荷/瑞等任意语种），规划一份**统一的标准痛点维度表**，供后续多路并发子 Agent 共享，避免同义维度分裂（例如把做工拆成 `build_quality` 和 `hardware_build`）。
+你的任务是：结合本次待对比竞品的品类（`category`）、商品名称及抽样的 1-3 星中差评（支持中/英/德/法/西/意/荷/瑞等任意语种），规划一份**统一的标准痛点维度表**，供后续多路并发子 Agent 严格闭合选用，避免同义维度分裂（例如把做工拆成 `build_quality` 和 `hardware_build`，或把便携拆成 `portability` 和 `weight_portability`）。
 
 输出要求：
-1. 固定规划 **8 至 10 个**最核心、彼此互斥的痛点维度，既覆盖该品类的典型高频痛点，也覆盖抽样差评中真实出现的特有问题。
+1. 固定规划 **8 至 12 个**最核心、彼此互斥的痛点维度，既覆盖该品类的典型高频痛点（如续航/容量、快充/发热、重量便携、做工接口、数显兼容、售后等），也覆盖抽样差评中真实出现的特有问题；不要输出 `other`（系统会自动附加 `other: 其他问题` 作为兜底）。
 2. 键（key）统一为简短英文 `snake_case`（如 `battery`、`build_quality`、`screen_display`、`software_compatibility`、`connectivity`、`after_sales`）。
 3. 值（label）为 **2 至 6 个中文字**的简洁中文显示名（如 `"续航电池"`、`"硬件做工"`、`"屏幕显示"`、`"系统兼容"`）。
 4. 仅输出**严格 JSON 对象**（禁止输出 Markdown 代码块标记或任何 JSON 之外的文字）。
@@ -164,13 +165,14 @@ TAXONOMY_PLAN_SYSTEM_PROMPT = """你是一名资深的跨境电商用户之声�
 
 
 def _format_dimensions_guidance(dimensions: dict[str, str] | None) -> str:
-    """将标准痛点维度表格式化为提示词片段；未提供时返回空字符串。"""
+    """将标准痛点维度表格式化为严格闭合提示词片段；未提供时返回空字符串。"""
     if not dimensions:
         return ""
     lines = [f"- {key}: {label}" for key, label in dimensions.items()]
+    lines.append("- other: 其他问题（仅当某痛点完全无法归入以上任意维度时使用）")
     return (
-        "标准痛点维度表（请优先严格从以下维度 key 中选用；仅当出现表中完全无法覆盖的"
-        "高频特有问题时，才允许额外新增 1-2 个简短英文 snake_case 维度）：\n"
+        "标准痛点维度表（严格闭合约束：`dimension` 必须严格从以下维度 key 中选用，"
+        "严禁自造任何表外英文维度名；实在无法归入具体维度的问题统一归入 `other`）：\n"
         + "\n".join(lines)
         + "\n\n"
     )
@@ -179,10 +181,10 @@ def _format_dimensions_guidance(dimensions: dict[str, str] | None) -> str:
 def build_taxonomy_plan_messages(
     payloads: Sequence[ProductReviewsPayload],
     *,
-    max_samples: int = 12,
+    max_samples: int = 16,
     max_chars: int = 160,
 ) -> list[dict[str, str]]:
-    """构造前置维度规划消息：汇总商品概况并轮询抽样最多 12 条 1-3 星差评。"""
+    """构造前置维度规划消息：汇总商品概况并轮询抽样最多 16 条 1-3 星差评。"""
     # 1. 汇总待对比商品的基本信息（绝不包含 aspect_hint）
     product_lines = [
         f"- {p.sku} | {p.product_name} | category={p.category or '未标注'} | platform={p.platform}"
@@ -214,7 +216,7 @@ def build_taxonomy_plan_messages(
         + "\n".join(product_lines)
         + f"\n\n抽样 1-3 星中差评（共 {len(sample_lines)} 条）：\n"
         + samples_block
-        + "\n\n请基于以上信息规划 8-10 个核心、互斥的标准痛点维度，严格输出 JSON。"
+        + "\n\n请基于以上信息规划 8-12 个核心、互斥的标准痛点维度，严格输出 JSON。"
     )
     return [
         {"role": "system", "content": TAXONOMY_PLAN_SYSTEM_PROMPT},

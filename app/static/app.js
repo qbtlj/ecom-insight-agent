@@ -54,6 +54,7 @@ const DIMENSION_LABELS = {
   data_transfer: "数据传输",
   accessories: "配件问题",
   wifi: "Wi-Fi连接",
+  other: "其他问题",
 };
 
 const CHART_COLORS = ["#2563eb", "#0ea5e9", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899"];
@@ -941,7 +942,12 @@ function renderPainPointChart() {
       aspectMaxRatio[aspect] = Math.max(aspectMaxRatio[aspect] || 0, metric.value);
     }
   }
-  const allAspects = Object.keys(aspectMaxRatio).sort((a, b) => aspectMaxRatio[b] - aspectMaxRatio[a]);
+  // 按最高提及率降序排列，并将兜底维度 "other"（其他问题）固定排在最右侧
+  const allAspects = Object.keys(aspectMaxRatio).sort((a, b) => {
+    if (a === "other" && b !== "other") return 1;
+    if (b === "other" && a !== "other") return -1;
+    return aspectMaxRatio[b] - aspectMaxRatio[a];
+  });
   if (allAspects.length === 0) return;
 
   const totalAspectCount = allAspects.length;
