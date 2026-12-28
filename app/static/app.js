@@ -17,6 +17,7 @@ const state = {
   reportRafId: null,  // requestAnimationFrame 节流句柄，避免高频 chunk 重复重绘
   chartInstance: null,
   drawerRequestSeq: 0, // 防止快速连续点击柱子时旧请求覆盖新结果
+  drawerAbortController: null, // 切换柱子或关闭抽屉时立即中止旧查库/翻译请求，释放浏览器并发连接
   abortController: null,
   isRunning: false,
 };
@@ -1050,11 +1051,21 @@ function renderPainPointChart() {
 // 5. 右侧滑出原评溯源抽屉（首屏秒开原文 + 后台异步补译文）
 // ============================================================================
 
+function abortDrawerRequests() {
+  if (state.drawerAbortController) {
+    state.drawerAbortController.abort();
+    state.drawerAbortController = null;
+  }
+}
+
 async function openEvidenceDrawer(barData) {
   const { sku, aspect, count, summary, review_ids: rawIds = [], customTitle = "" } = barData;
   const aspectLabel = aspect ? getAspectLabel(aspect) : "";
   const meta = sku ? state.skuMetaMap[sku] : null;
   const skuDisplay = meta ? `${sku} · ${meta.name}` : sku;
+
+  // 切换柱子时立刻中止上一次尚未返回的查库/翻译请求，避免占满浏览器 HTTP/1.1 并发连接槽
+  abortDrawerRequests();
 
   // 打开抽屉并展示首屏查库加载态
   dom.drawerTitle.textContent =
@@ -1073,6 +1084,8 @@ async function openEvidenceDrawer(barData) {
   // 后端单次上限 100 条，超限时截断并明确提示
   const queryIds = rawIds.slice(0, 100);
   const reqSeq = ++state.drawerRequestSeq;
+  const controller = new AbortController();
+  state.drawerAbortController = controller;
   dom.drawerBody.innerHTML = `
     <div class="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
       <span class="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin"></span>
@@ -1085,6 +1098,7 @@ async function openEvidenceDrawer(barData) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ review_ids: queryIds, translate: false }),
+      signal: controller.signal,
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const payload = await resp.json();
@@ -1104,20 +1118,21 @@ async function openEvidenceDrawer(barData) {
 
     // 第 2 步：若含非中文评论，后台静默请求 translate=true 并原地补全译文区
     if (nonZhIds.length > 0) {
-      loadDrawerTranslationsAsync(nonZhIds, reqSeq);
+      loadDrawerTranslationsAsync(nonZhIds, reqSeq, controller.signal);
     }
   } catch (err) {
-    if (reqSeq !== state.drawerRequestSeq) return;
+    if (err?.name === "AbortError" || reqSeq !== state.drawerRequestSeq) return;
     dom.drawerBody.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">加载原始评论失败：${escapeHtml(err.message)}</div>`;
   }
 }
 
-async function loadDrawerTranslationsAsync(nonZhIds, reqSeq) {
+async function loadDrawerTranslationsAsync(nonZhIds, reqSeq, signal) {
   try {
     const resp = await fetch("/api/reviews/by-ids", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ review_ids: nonZhIds, translate: true }),
+      signal,
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const payload = await resp.json();
@@ -1133,7 +1148,7 @@ async function loadDrawerTranslationsAsync(nonZhIds, reqSeq) {
       }
     });
   } catch (err) {
-    if (reqSeq !== state.drawerRequestSeq) return;
+    if (err?.name === "AbortError" || reqSeq !== state.drawerRequestSeq) return;
     // 翻译降级失败时静默移除加载占位，保留已展示的原文卡片
     dom.drawerBody.querySelectorAll(".translation-slot").forEach((slot) => slot.remove());
   }
@@ -1209,6 +1224,9 @@ function buildEvidenceCardHtml(rev, expectAsyncTranslation = false) {
 }
 
 function closeEvidenceDrawer() {
+  // 关闭抽屉时递增序号并中止在途查库/翻译请求，避免后台继续占用连接
+  state.drawerRequestSeq++;
+  abortDrawerRequests();
   if (!dom.drawerRoot) return;
   dom.drawerRoot.classList.add("hidden");
   dom.drawerRoot.setAttribute("aria-hidden", "true");

@@ -430,3 +430,63 @@ async def test_analyze_stream_emits_ordered_report_chunks(monkeypatch: pytest.Mo
     report_done = next(data for name, data in frames if name == "report_done")
     assert deltas == expected_chunks
     assert "".join(deltas).strip() == report_done["report_markdown"]
+
+
+@pytest.mark.asyncio
+async def test_open_stream_graph_runs_langfuse_init_and_flush_non_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 open_stream_graph 将 Langfuse 同步初始化与 flush 卸载到后台线程，不阻塞事件循环。"""
+    import time
+    from contextlib import contextmanager
+
+    flush_done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    init_ran_in_bg = False
+
+    class _SlowSyncTracer:
+        def __init__(self, *, explicit_parent: bool = False) -> None:
+            nonlocal init_ran_in_bg
+            time.sleep(0.15)
+            init_ran_in_bg = True
+            self.enabled = True
+            self.client = object()
+            self.root_trace_context = None
+
+        @contextmanager
+        def start_trace(self, *_args, **_kwargs):
+            yield None
+
+        def flush_and_shutdown(self) -> None:
+            time.sleep(0.15)
+            loop.call_soon_threadsafe(flush_done.set)
+
+    class _FakeClient:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(analyze_api, "_create_llm_client", lambda: (_FakeClient(), "mock-model", "http://mock"))
+    monkeypatch.setattr(analyze_api, "_LangfuseTracer", _SlowSyncTracer)
+
+    # 并发跑一个高频心跳协程，若 init 阻塞了主事件循环，心跳数会退化为 0~1
+    ticks = 0
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        for _ in range(6):
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    body = analyze_api.AnalyzeStreamRequest(skus=["SKU-A"])
+
+    async def _use_graph() -> float:
+        async with analyze_api.open_stream_graph(body) as graph:
+            assert graph is not None
+            t_exit = time.perf_counter()
+        return time.perf_counter() - t_exit
+
+    exit_elapsed, _ = await asyncio.gather(_use_graph(), _heartbeat())
+    assert init_ran_in_bg is True
+    assert ticks >= 4  # 事件循环在 Langfuse 0.15s 同步初始化期间保持自由调度
+    assert exit_elapsed < 0.1  # 上下文退出立刻返回，不干等 0.15s flush
+    await asyncio.wait_for(flush_done.wait(), timeout=2.0)

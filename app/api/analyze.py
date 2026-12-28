@@ -79,11 +79,31 @@ def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {payload}\n\n"
 
 
+# 持有后台异步 flush 任务强引用，防止 Langfuse 上报线程任务被 GC 提前回收
+_background_flush_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_tracer_flush(tracer: _LangfuseTracer) -> None:
+    """在后台线程非阻塞上报并关闭 Langfuse，避免同步网络 I/O 卡住事件循环与 SSE done 帧。"""
+    if not tracer.enabled and tracer.client is None:
+        return
+    task = asyncio.create_task(asyncio.to_thread(tracer.flush_and_shutdown))
+    _background_flush_tasks.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _background_flush_tasks.discard(done_task)
+        if not done_task.cancelled() and done_task.exception() is not None:
+            logger.warning("Langfuse 后台异步 flush 异常（已忽略）: %s", done_task.exception())
+
+    task.add_done_callback(_on_done)
+
+
 @asynccontextmanager
 async def open_stream_graph(body: AnalyzeStreamRequest):
-    """构建本次 SSE 请求专用的并行分析图，并在结束或断连时释放客户端与追踪器。"""
+    """构建本次 SSE 请求专用的并行分析图，并在结束或断连时非阻塞释放客户端与追踪器。"""
     client, model, _ = _create_llm_client()
-    tracer = _LangfuseTracer(explicit_parent=True)
+    # 将同步的 Langfuse auth_check 放到工作线程，防止海外网络抖动阻塞整个 FastAPI 事件循环
+    tracer = await asyncio.to_thread(_LangfuseTracer, explicit_parent=True)
     try:
         with tracer.start_trace(
             "sse_analyze_stream",
@@ -103,7 +123,7 @@ async def open_stream_graph(body: AnalyzeStreamRequest):
             )
     finally:
         await client.close()
-        tracer.flush_and_shutdown()
+        _schedule_tracer_flush(tracer)
 
 
 async def _replay_cached_stream(cached: dict[str, Any], body: AnalyzeStreamRequest):
